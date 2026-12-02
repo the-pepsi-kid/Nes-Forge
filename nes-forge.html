@@ -13248,13 +13248,25 @@ function select(project, mode, inPlace = false) {
   }
   return sync(draft);
 }
-function compile(project, mode = modeOf(project)) {
-  const draft = prepareProject(project, mode);
-  if (sv.BuildGraph.backendFor(draft) !== 'native-art') {
+function compileArtwork(project) {
+  if (sv.BuildGraph.backendFor(project) !== 'native-art') {
     throw Error('The selected project uses a gameplay or native-source build. Use a static artwork project to compile these profiles.');
   }
-  const artifact = Forge.core.build({project: draft, options: {allowViewer: true}});
+  const artifact = Forge.core.build({project, options: {allowViewer: true}});
   return {...artifact, profile: artifact.profile.id};
+}
+function compileCurrentProfile(project, mode) {
+  if (sv.BuildGraph.backendFor(project) !== 'native-art' || mode !== modeOf(project)) return null;
+  // Existing native projects may mix standard scenes and raster scenes. Keep
+  // their bank allocations when the compiler already accepts those assets.
+  try {
+    return compileArtwork(project);
+  } catch (_) {
+    return null;
+  }
+}
+function compile(project, mode = modeOf(project)) {
+  return compileCurrentProfile(project, mode) || compileArtwork(prepareProject(project, mode));
 }
 function geometry(s,mode){const m=s.captureMeta||{},r=m.nativeRaster,mu=m.nativeMultiRaster,ex=m.nativeExtended;let pal=s.pal,sprPal=s.sprPal,sprChr=s.sprChr,oam=s.oam,emphasis=y=>0,pattern=t=>s.chr[s.nt[t]],palette=t=>attr(s.attr,t);
  if(['extended','photometric','structural','composite'].includes(mode)){if(!ex)throw Error('This scene has no prepared MMC5 assets. Rebuild it first.');if(ex.baseSignature!==sv.NativeArt.signature(s))throw Error('Stale MMC5 assets; rebuild this scene.');const v=mode==='extended'?null:m.nativeFidelity?.profiles?.[mode];pal=v?.pal||ex.pal;sprPal=v?.sprPal||ex.sprPal;sprChr=ex.sprChr;oam=ex.oam;pattern=t=>ex.patterns[ex.map[t]];palette=t=>ex.palette[t];emphasis=y=>v?.emphasis||0;}
@@ -13302,7 +13314,15 @@ function prepareProject(p,mode,inPlace=false){if(!inPlace)p=clone(p);for(let i=0
  a.imageCompatibility={version:1,method:'lossless promotion of current indexed fallback; neutral effects for other scenes',staleRaster:!!staleRaster,replacedStale};}
  return select(p,mode,true);}
 function start(scene,rgb,options={},onProgress){requireStatic(scene);const base=clone(scene),meta=base.captureMeta||={};for(const k of ['nativeExtended','nativeFidelity','nativeFidelityMode','nativeExtendedEnabled','nativeMultiRaster','nativeMultiRasterEnabled','nativeRasterColor','nativeRasterColorEnabled','nativeArtAnimation'])delete meta[k];if(meta.nativeRaster){try{sv.NativeArt.validateRaster(base,meta.nativeRaster);}catch{delete meta.nativeRaster;}}const job=sv.NativeArtPalette.start(base,rgb,options,onProgress);return {cancel:job.cancel,promise:job.promise.then(r=>{const s=r.scene,m=s.captureMeta||={};m.nativeArtProfile='mmc3';m.mode='image';m.importOptions={...(m.importOptions||{}),...options};if(m.nativeRaster)m.nativeRaster.baseSignature=sv.NativeArt.signature(s);m.nativeExtended=makeExtended(s,rgb);m.nativeMultiRaster=makeMulti(s,rgb);const target=targetLab(rgb,options);m.nativeFidelity=makeFidelity(s,rgb,options,target);m.nativeRasterColor=makeRegional(s,rgb,options,target);return {...r,scene:s,after:render(s,options.profile||'standard')};})};}
-function replace(p,index,s,mode,only=false){p=clone(p);p.scenes[index]=clone(s);if(only)for(let i=0;i<p.scenes.length;i++)p.scenes[i].buildInclude=i===index;return prepareProject(p,mode,true);}
+function replace(project, index, scene, mode, only = false) {
+  const draft = clone(project);
+  if (!only && JSON.stringify(project.scenes[index]) === JSON.stringify(scene) && compileCurrentProfile(project, mode)) {
+    return draft;
+  }
+  draft.scenes[index] = clone(scene);
+  if (only) for (let i = 0; i < draft.scenes.length; i++) draft.scenes[i].buildInclude = i === index;
+  return prepareProject(draft, mode, true);
+}
 // Local native layer editing. All mutations occur on cloned scene data.
 const methods=['background','sprite','joint','structural','dither','composite','protect','animation'];
 function region(r){if(!r||![r.x,r.y,r.width,r.height].every(Number.isInteger)||r.x<0||r.y<0||r.width<1||r.height<1||r.x+r.width>256||r.y+r.height>240)throw Error('Select a valid rectangle first.');return r;}
