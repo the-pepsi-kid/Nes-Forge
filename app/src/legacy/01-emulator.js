@@ -49,7 +49,7 @@ function emuReadJoyState(){if(S.tab!=='emu')return 0;let value=0;[['KeyZ','KeyA'
 function ppuMirror(a){a&=0xFFF;return emu.mirroring===4?a:emu.mirroring===0?((a>>1)&0x400)|(a&0x3FF):emu.mirroring===1?a&0x7FF:emu.mirroring===3?0x400|(a&0x3FF):a&0x3FF;}
 
 // ── PPU read/write (with CHR-RAM and bank switching support) ──
-function ppuBusRead(a){a&=0x3FFF;if(a<0x2000){const source=emu.hasChrRam?emu.chrRam:emu.chrRom;if(!source?.length)return 0;let offset;if(emu.mapper===4)offset=(emu.chrPages?.[a>>10]||0)+(a&1023);else offset=(a<4096?emu.chrBank0:emu.chrBank1)+(a&4095);return source[offset%source.length]||0;}if(a<0x3F00)return emu.vram[ppuMirror(a-0x2000)]||0;let p=a&31;if((p&19)===16)p-=16;return emu.palRam[p]&63;}
+function ppuBusRead(a){a&=0x3FFF;if(a<0x2000){const source=emu.hasChrRam?emu.chrRam:emu.chrRom;if(!source?.length)return 0;let offset;if(emu.mapper===5)offset=emu.mmc5SpriteBank*4096+(a&4095);else if(emu.mapper===4)offset=(emu.chrPages?.[a>>10]||0)+(a&1023);else offset=(a<4096?emu.chrBank0:emu.chrBank1)+(a&4095);return source[offset%source.length]||0;}if(a<0x3F00)return emu.vram[ppuMirror(a-0x2000)]||0;let p=a&31;if((p&19)===16)p-=16;return emu.palRam[p]&63;}
 function ppuBusWrite(a,v){a&=0x3FFF;v&=255;if(a<8192){if(emu.hasChrRam){const off=emu.mapper===4?(emu.chrPages?.[a>>10]||0)+(a&1023):(a<4096?emu.chrBank0:emu.chrBank1)+(a&4095);emu.chrRam[off%emu.chrRam.length]=v;}return;}if(a<0x3F00){emu.vram[ppuMirror(a-0x2000)]=v;return;}let p=a&31;if((p&19)===16)p-=16;emu.palRam[p]=v&63;if((p&3)===0)emu.palRam[p^16]=v&63;}
 
 // ── CPU memory bus ──
@@ -140,6 +140,13 @@ function cpuWrite(a,v){
   if(a>=0x4000&&a<=0x4013){emu.apuRegs[a-0x4000]=v;apuWrite(a,v);return}
   if(a===0x4015){emu.apuStatus=v;apuWrite(a,v);return}
   if(a===0x4017){emu.apuFrameCounter=v;apuWrite(a,v);return}
+  // Forge's extended-art cartridge uses fixed PRG, a 4 KiB sprite bank and ExRAM.
+  if (emu.mapper === 5 && a >= 0x5000 && a < 0x6000) {
+    if (a === 0x5104) emu.mmc5ExMode = v & 3;
+    else if (a === 0x5123 || a === 0x5127) emu.mmc5SpriteBank = v;
+    else if (a >= 0x5c00 && emu.mmc5ExMode === 2) emu.mmc5Ex[a & 1023] = v;
+    return;
+  }
   // SRAM ($6000-$7FFF)
   if(a>=0x6000&&a<0x8000){if(emu.sram)emu.sram[a&0x1FFF]=v;return}
   // Mapper writes ($8000+)
@@ -284,7 +291,18 @@ function emuRunFrame(){if(!emu.loaded)return;const deadline=performance.now()+20
 }
 
 // ── Reset ──
-function emuDoReset(){emu._ppuFrameLine=-1;if(emu.poseWatch){emu.poseWatch.apps=[];emu.poseWatch.dropped=0;}emu.A=emu.X=emu.Y=0;emu.SP=0xFD;emu.C=emu.Z=emu.D=emu.V=emu.N=0;emu.I=1;emu.cycles=0;emu.frameCount=0;emu._nextFrameCycle=0;emu.ram.fill(0);emu.vram.fill(0);emu.palRam.fill(0);emu.oamMem.fill(255);if(emu.hasChrRam)emu.chrRam.fill(0);emu.mirroring=emu.initialMirror??1;emu.prgBank0=0;emu.prgBank1=Math.max(0,emu.prgSize-16384);emu.chrBank0=0;emu.chrBank1=4096;emu.chrPages=Array.from({length:8},(_,i)=>i*1024);if(emu.mapper===1){emu.mmc1Shift=0x10;emu.mmc1Ctrl=0x0C;emu.mmc1Chr0=emu.mmc1Chr1=emu.mmc1Prg=0;mmc1UpdateBanks();}if(emu.mapper===4){emu.mmc3Banks.fill(0);emu.mmc3BankSel=emu.mmc3PrgMode=emu.mmc3ChrMode=emu.mmc3IrqLatch=emu.mmc3IrqCounter=0;emu.mmc3IrqEnabled=emu.mmc3IrqReload=false;mmc3UpdateBanks();}if([7,11,66].includes(emu.mapper)){emu.prgBank1=16384%emu.prgSize;if(emu.mapper===7)emu.mirroring=2;}emu.irqPending=false;emu.apuRegs.fill(0);emu.apuStatus=emu.apuFrameCounter=0;emu.ppuCtrl=emu.ppuMask=emu.oamAddr=0;emu.ppuStatus=0;emu.vAddr=emu.tAddr=emu.ppuBuf=emu.fineX=0;emu.wLatch=false;emu.joyShift=emu.joyState=0;emu.joyStrobe=false;emu.spr0Line=-1;emu.tAddrPre=emu.tAddrPost=emu.fineXPre=emu.fineXPost=0;emu.chrBank0Pre=emu.chrBank0Post=emu.chrBank0;emu.chrBank1Pre=emu.chrBank1Post=emu.chrBank1;emu.PC=cpuRead16(0xFFFC);apuSilence();apuReset();emu.opsMissed=0;emuPerf.fps=emuPerf.frameMs=emuPerf.maxFrameMs=emuPerf.dropped=emuPerf.backlogMs=emuPerf.budgetYields=0;if(emu.frameBuffer)emu.frameBuffer.fill(0);if(emu.bgFrameBuffer)emu.bgFrameBuffer.fill(0);}
+function emuDoReset(){emu._ppuFrameLine=-1;if(emu.poseWatch){emu.poseWatch.apps=[];emu.poseWatch.dropped=0;}emu.A=emu.X=emu.Y=0;emu.SP=0xFD;emu.C=emu.Z=emu.D=emu.V=emu.N=0;emu.I=1;emu.cycles=0;emu.frameCount=0;emu._nextFrameCycle=0;emu.ram.fill(0);emu.vram.fill(0);emu.palRam.fill(0);emu.oamMem.fill(255);if(emu.hasChrRam)emu.chrRam.fill(0);emu.mirroring=emu.initialMirror??1;
+  if (emu.mapper === 5) {
+    emu.mirroring = 2;
+    emu.mmc5Ex = new Uint8Array(1024);
+    emu.mmc5ExMode = 0;
+    emu.mmc5SpriteBank = 0;
+  } else if (emu.mmc5Ex) {
+    delete emu.mmc5Ex;
+    delete emu.mmc5ExMode;
+    delete emu.mmc5SpriteBank;
+  }
+  emu.prgBank0=0;emu.prgBank1=Math.max(0,emu.prgSize-16384);emu.chrBank0=0;emu.chrBank1=4096;emu.chrPages=Array.from({length:8},(_,i)=>i*1024);if(emu.mapper===1){emu.mmc1Shift=0x10;emu.mmc1Ctrl=0x0C;emu.mmc1Chr0=emu.mmc1Chr1=emu.mmc1Prg=0;mmc1UpdateBanks();}if(emu.mapper===4){emu.mmc3Banks.fill(0);emu.mmc3BankSel=emu.mmc3PrgMode=emu.mmc3ChrMode=emu.mmc3IrqLatch=emu.mmc3IrqCounter=0;emu.mmc3IrqEnabled=emu.mmc3IrqReload=false;mmc3UpdateBanks();}if([7,11,66].includes(emu.mapper)){emu.prgBank1=16384%emu.prgSize;if(emu.mapper===7)emu.mirroring=2;}emu.irqPending=false;emu.apuRegs.fill(0);emu.apuStatus=emu.apuFrameCounter=0;emu.ppuCtrl=emu.ppuMask=emu.oamAddr=0;emu.ppuStatus=0;emu.vAddr=emu.tAddr=emu.ppuBuf=emu.fineX=0;emu.wLatch=false;emu.joyShift=emu.joyState=0;emu.joyStrobe=false;emu.spr0Line=-1;emu.tAddrPre=emu.tAddrPost=emu.fineXPre=emu.fineXPost=0;emu.chrBank0Pre=emu.chrBank0Post=emu.chrBank0;emu.chrBank1Pre=emu.chrBank1Post=emu.chrBank1;emu.PC=cpuRead16(0xFFFC);apuSilence();apuReset();emu.opsMissed=0;emuPerf.fps=emuPerf.frameMs=emuPerf.maxFrameMs=emuPerf.dropped=emuPerf.backlogMs=emuPerf.budgetYields=0;if(emu.frameBuffer)emu.frameBuffer.fill(0);if(emu.bgFrameBuffer)emu.bgFrameBuffer.fill(0);}
 
 // ── Load ROM into emulator ──
 async function emuLoadRom(e){
@@ -846,7 +864,14 @@ function updateEmuSidebar(){
 }
 
 // Build & Run integration
-function buildAndRun(){let rom;try{window._buildAndRunMode=true;rom=buildNesRom();}finally{window._buildAndRunMode=false;}if(!rom)return false;if(!emuLoadRomData(rom,'Current project build'))return false;switchTab('emu');emuToggleRun();return true;}
+function buildAndRun(){let rom;try{window._buildAndRunMode=true;rom=buildNesRom();}finally{window._buildAndRunMode=false;}if(!rom)return false;
+  try {
+    Forge.core.loadCartridge({target: 'nes', bytes: rom, name: 'Current project build', initialFrames: 30});
+  } catch (error) {
+    reportError(error);
+    return false;
+  }
+  switchTab('emu');emuToggleRun();return true;}
 
 // ═══════════════════════════════════════════════
 // NES FORGE: 6502 DISASSEMBLER

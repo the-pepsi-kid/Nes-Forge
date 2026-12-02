@@ -119,6 +119,9 @@ def main() -> int:
     ap.add_argument('--review-workorders', help='Private, source-bound QWEN_NEXT_WORKORDERS.json from extraction_update_review.py')
     ap.add_argument('--api', default='http://127.0.0.1:1337/v1', help='Loopback Atomic Chat endpoint only')
     ap.add_argument('--timeout', type=int, default=600, help='Per native tool timeout in seconds')
+    ap.add_argument('--closed-loop', action='store_true', help='Run the authorized authored-fixture recovery demonstration')
+    ap.add_argument('--worker', default='http://127.0.0.1:8787', help='Paired Capture Worker for --closed-loop')
+    ap.add_argument('--headless', action='store_true', help='Enter the pairing code in the terminal for --closed-loop')
     args = ap.parse_args()
     try:
         source_root = Path(args.forge_root).expanduser().resolve()
@@ -134,6 +137,10 @@ def main() -> int:
             raise ValueError('--max-roms must be 1–800.')
         if args.timeout < 10 or args.timeout > 3600:
             raise ValueError('--timeout must be 10–3600 seconds.')
+        if args.closed_loop and (not args.rom or not args.model or args.no_ai or args.audio or args.capture or args.review_workorders):
+            raise ValueError('--closed-loop requires --rom and --model and uses its own fixture-only workflow.')
+        if args.headless and not args.closed_loop:
+            raise ValueError('--headless is only for --closed-loop.')
         items = rom_list(args.rom, args.rom_dir, args.max_roms)
         output_root.mkdir(parents=True, exist_ok=True)
         # Do not let a user inadvertently commit private outputs to a Git repo.
@@ -146,6 +153,9 @@ def main() -> int:
             'Everything under private/ stays local. Review review/*.json before sharing.\n'
             'Do not publish ROMs, native projects, screen captures, raw bank dumps, audio, or private logs.\n'
             'Publishing compatibility metadata requires explicit owner approval.\n', encoding='utf-8')
+        if args.closed_loop:
+            from closed_loop import run_demo
+            return run_demo(args, editor, identity['editor_sha256'], items[0], output_root)
         print(f'Canonical Forge: {identity["release"]} / {identity["editor_sha256"][:16]}')
         print(f'Investigating {len(items)} unique ROM(s). All outputs stay local: {output_root}')
         bad = 0

@@ -11,6 +11,15 @@
     {"role":"qa", "mission":"hashes, reproducibility, runtime trace checks, native round-trip tests", "implementation":"partial deterministic gates; 1:1 parity not established"}
   ],
   "model": {"provider":"optional local OpenAI-compatible loopback endpoint", "current_scope":"up to three suggested investigation tasks, never auto-executed", "scheduling":"sequential_inference", "future":"separate task contracts, role prompts and model benchmarks"},
+  "closed_loop_demo": {
+    "fixture_sha256": "91faa45ceefd32b1288e1b276777eb77d4ada6e5a3a28fdf6d08c65505c844b2",
+    "model_mutation_authority": false,
+    "human_approval": ["execute_exact_plan", "import_exact_bundle"],
+    "eligible_categories": ["screens", "chr_graphics", "palettes", "sprites"],
+    "seed": 7,
+    "budgets": {"frames": 300, "wallMs": 20000, "observations": 20, "cells": 10, "stateBytes": 50331648, "stall": 60},
+    "model_proposed_jobs": 1
+  },
   "forbidden_actions": ["push_to_github", "commit_files", "alter_original_rom", "publish_private_assets", "send_rom_to_ai", "agent_shell_execution", "claim_rebuild_without_round_trip"],
   "acceptance_gates": ["rom_sha256", "canonical_editor_sha256", "independent_original_byte_comparison", "source_offset_or_trace", "domain_specific_verification", "independent_parity", "edit_rebuild_roundtrip"]
 }

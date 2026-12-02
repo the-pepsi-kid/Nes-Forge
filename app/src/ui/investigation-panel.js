@@ -49,12 +49,12 @@ const css=el('style');css.textContent='#agentLabPanel{flex:1 0 100%;box-sizing:b
  '#agentLabBody .al-recovered{color:#ffd27f}#agentLabBody .al-unresolved{color:#d8c8ff}#agentLabBody .al-failure{color:#ff9a9a}#agentLabNotices{margin:4px 0;padding:0;list-style:none}#agentLabNotices li{margin:2px 0}';
 document.head.appendChild(css);
 // ---------- requests ----------
-async function signedFetch(method,pathName,payload){
-  const p=state.pairing;if(!p)throw Error('not paired with a worker');
+async function signedFetch(method,pathName,payload,timeout){
+  const p=state.pairing,url=state.url;if(!p)throw Error('not paired with a worker');
   const text=payload===undefined?'':JSON.stringify(payload),time=Date.now(),nonce=b64url(crypto.getRandomValues(new Uint8Array(18)));
   const msg=[method,pathName,String(time),nonce,hex(await crypto.subtle.digest('SHA-256',enc.encode(text)))].join('\n');
   const sig=b64url(await crypto.subtle.sign('HMAC',p.key,enc.encode(msg)));
-  const r=await fetch(state.url.replace(/\/$/,'')+pathName,{method,headers:{'content-type':'application/json','x-forge-client':p.clientId,'x-forge-time':String(time),'x-forge-nonce':nonce,'x-forge-signature':sig},...(payload===undefined?{}:{body:text})});
+  const r=await fetch(url.replace(/\/$/,'')+pathName,{method,headers:{'content-type':'application/json','x-forge-client':p.clientId,'x-forge-time':String(time),'x-forge-nonce':nonce,'x-forge-signature':sig},...(payload===undefined?{}:{body:text}),...(timeout?{signal:AbortSignal.timeout(timeout)}:{})});
   const data=await r.json().catch(()=>({}));if(!r.ok)throw Object.assign(Error(data.error||('worker answered '+r.status)),{status:r.status});return data;
 }
 async function pair(url,code){
@@ -101,10 +101,10 @@ function candidates(){
   return out;
 }
 const b64=bytes=>{let s='';for(let i=0;i<bytes.length;i+=0x8000)s+=String.fromCharCode.apply(null,bytes.subarray(i,i+0x8000));return btoa(s);};
-async function enqueue(rom,reason,plan=null){
+async function enqueue(rom,reason,plan=null,timeout){
   const bytes=rom.bytes instanceof Uint8Array?rom.bytes:rom.bytes();if(!bytes)throw Error('the ROM bytes are no longer available; import it again');
   let job;
-  if(plan)job=await signedFetch('POST','/jobs',{rom:b64(bytes),name:rom.name,plan,reason});
+  if(plan)job=await signedFetch('POST','/jobs',{rom:b64(bytes),name:rom.name,plan,reason},timeout);
   else{try{job=await signedFetch('POST','/jobs',{rom:b64(bytes),name:rom.name,plan:'profile',reason});}
     catch(e){if(/no profile plan/.test(e.message))job=await signedFetch('POST','/jobs',{rom:b64(bytes),name:rom.name,plan:'generic',reason});else throw e;}}
   state.requested.add(job.id);return job;
@@ -202,6 +202,65 @@ function setOptions({autoInvestigate,autoImport:imp,autoContinue}={}){
   if(typeof autoContinue==='boolean'){settings.autoContinue=autoContinue;store.set('autoContinue',autoContinue?'1':'0');}
   if(typeof imp==='boolean'){if(imp&&!settings.autoImport){settings.autoImportSince=Date.now();store.set('autoImportSince',String(settings.autoImportSince));}settings.autoImport=imp;store.set('autoImport',imp?'1':'0');}
   render();schedule();void refresh();return {...settings};
+}
+// Closed-loop calls reuse the paired transport. Only the editor sees cartridge bytes or full evidence.
+const agentHex=/^[a-f0-9]{64}$/, agentJob=/^\d{14}-[a-f0-9]{8}-[a-f0-9]{6}$/;
+const agentDigest=async value=>hex(await crypto.subtle.digest('SHA-256',enc.encode(JSON.stringify(value))));
+async function agentStatus(url,sha256){
+  if(!state.pairing||state.url!==url)throw Error('the requested local worker is not paired');
+  if(settings.autoInvestigate||settings.autoContinue||settings.autoImport)throw Error('turn off automatic investigation and intake for the demo');
+  const status=await signedFetch('GET','/status',undefined,5000);
+  if(status.worker?.id!==state.pairing.workerId||status.client?.id!==state.pairing.clientId)throw Error('paired worker identity changed');
+  return {worker:status.worker,client:status.client,jobs:status.jobs.filter(j=>j.rom.sha256===sha256).map(j=>({
+    id:j.id,state:j.state,requestedBy:j.requestedBy,reason:j.reason,plan:j.plan.sha256,rom:j.rom.sha256,frames:j.frames,
+    exploration:j.exploration,checkpointBlocked:j.failures.some(f=>f.error==='authorized recovery checkpoint changed or is unavailable')
+  }))};
+}
+function agentScope(scope){
+  if(state.url!==scope.url||state.pairing?.workerId!==scope.worker||state.pairing?.clientId!==scope.client||
+      settings.autoInvestigate||settings.autoContinue||settings.autoImport)throw Error('authorized worker pairing or demo settings changed');
+}
+async function agentEnqueue(scope,sha256,plan,reason){
+  const rom=services.RomImports.list().find(r=>r.sha256===sha256),bytes=services.RomImports.bytes(sha256);
+  if(!rom||!bytes||await services.RomImports.sha256(bytes)!==sha256)throw Error('the authorized cartridge is unavailable or changed');
+  agentScope(scope);
+  return enqueue({name:'game.nes',bytes},reason,plan,5000);
+}
+let stagedAgentEvidence=null;
+async function agentBundle(scope,id){
+  agentScope(scope);
+  if(!agentJob.test(id))throw Error('invalid investigation ID');
+  return signedFetch('GET','/jobs/'+encodeURIComponent(id)+'/bundle',undefined,5000);
+}
+async function agentStage(expected,receipt){
+  stagedAgentEvidence=null;
+  const bundle=await agentBundle(expected.scope,expected.id),job=bundle.job,records=bundle.records;
+  if(bundle.format!=='NESForgeInvestigationResults'||bundle.version!==1||job?.state!=='completed'||
+      job.id!==expected.id||job.rom?.sha256!==expected.rom||job.editorSha256!==expected.editor||
+      job.plan?.sha256!==expected.plan||job.exploration?.length!==1||await agentDigest(job.exploration[0])!==await agentDigest(receipt)||
+      !Array.isArray(records)||records.length!==receipt.recorded)throw Error('worker bundle does not match the authorized receipt');
+  const entries=records.map(({record},index)=>{
+    const p=record?.provenance;
+    if(record?.rom?.sha256!==expected.rom||p?.job!==expected.id||p.emulatorBuild!==expected.editor||
+        p.plan?.sha256!==expected.plan||p.plan.target!==0||p.plan.targetSha256!==receipt.targetSha256||
+        p.execution?.source!=='exploration'||p.execution.inputArchiveSha256!==receipt.checkpoint.inputArchiveSha256||
+        !agentHex.test(record.digests?.all)||!Number.isSafeInteger(record.frame))throw Error('worker frame provenance does not match the authorized receipt');
+    return {index,frame:record.frame,digest:record.digests.all,hasScene:!!record.scene};
+  });
+  const bundleSha256=await agentDigest(bundle);
+  stagedAgentEvidence={id:job.id,bundle,bundleSha256};
+  return {jobId:job.id,bundleSha256,entries};
+}
+async function agentImport(scope,id,bundleSha256){
+  const staged=stagedAgentEvidence;
+  stagedAgentEvidence=null;
+  if(staged?.id!==id||staged.bundleSha256!==bundleSha256||
+      await agentDigest(await agentBundle(scope,id))!==bundleSha256)throw Error('staged evidence changed');
+  agentScope(scope);
+  const result=await window.Forge.commands.run('library.importInvestigation',{bundle:staged.bundle},{adapter:'agent-lab'});
+  if(!result.ok)throw Error('QA intake could not process the bundle');
+  const qa=result.result;
+  return {job:qa.job,rom:qa.rom,imported:qa.imported,already:qa.already,rejected:qa.rejected.map(({index})=>index),entries:qa.entries};
 }
 // ---------- presentation ----------
 function stateText(j){
@@ -303,7 +362,7 @@ addEventListener('forge:catalog-recovery',e=>{const d=e.detail||{};
 root.addEventListener('toggle',()=>{if(root.open){requestAnimationFrame(()=>root.scrollIntoView({block:'nearest'}));if(state.pairing)void refresh();}});
 render();
 state.ready=pairingOp('get').then(p=>{if(p?.key){state.pairing=p;state.url=p.url||state.url;schedule();return refresh();}render();}).catch(e=>{state.error='pairing storage unavailable: '+e.message;render();});
-services.InvestigationPanel=Object.freeze({pair,forget,refresh,investigate,control,importJob,setOptions,candidates:()=>candidates().map(({bytes,...c})=>c),whenReady:()=>state.ready,
+services.InvestigationPanel=Object.freeze({pair,forget,refresh,investigate,control,importJob,setOptions,agentStatus,agentEnqueue,agentStage,agentImport,candidates:()=>candidates().map(({bytes,...c})=>c),whenReady:()=>state.ready,
   state:()=>({paired:!!state.pairing,connected:state.connected,error:state.error,settings:{...settings},jobs:state.status?.jobs||[],pending:[...state.pendingAuto.keys()],notices:state.notices.map(n=>n.text),
     imported:state.imported.map(p=>({job:p.job?.id,stats:p.stats})),catalogs:Object.fromEntries(state.catalogs)})});
 })();

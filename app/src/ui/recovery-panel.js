@@ -22,8 +22,24 @@ function cartridges(){const list=services.RomImports?.list?.()||[];return list.f
 async function bytesOf(sha){const b=R.romBytes(sha);if(!b)throw Error('import this ROM again to continue recovering it (cartridge bytes are not kept between sessions)');return b;}
 async function refresh(){if(!state.sha){state.ledger=null;state.report=null;render();return;}
   try{state.ledger=await R.ledger(state.sha);if(state.showReport)state.report=await R.assess(state.sha);}catch(e){state.message=e.message;}render();}
-async function act(fn){if(state.busy&&fn!==stopNow)return;state.busy=true;render();try{const r=await fn();if(r?.run)state.message=r.run.label+': '+r.run.stopReason+'; '+(r.registered??0)+' new observation'+(r.registered===1?'':'s')+' added to the library.';else if(r?.entryId)state.message='Captured into the library ('+(r.matched?'rebuilt without difference':'not rebuilt')+').';}
+async function act(fn){if(state.busy&&fn!==stopNow)return;state.busy=true;render();try{const r=await fn();state.open=null;
+    if(r?.run)state.message=r.run.label+': '+r.run.stopReason+'; '+(r.registered??0)+' new observation'+(r.registered===1?'':'s')+' added to the library'+(r.duplicates?' ('+r.duplicates+' repeated frame'+(r.duplicates===1?'':'s')+' not added again)':'')+'.'+translated(r);
+    else if(r?.entryId)state.message='Captured into the library ('+(r.matched?'rebuilt without difference':'not rebuilt')+').';
+    else if(r?.recording&&r.translatedLayouts?.length)state.message='Recording. Translated screens of '+r.translatedLayouts.length+' layout definition'+(r.translatedLayouts.length===1?'':'s')+' are looked for in what the game displays.';}
   catch(e){state.message=e.message;}finally{state.busy=false;await refresh();}}
+// what a run or a recording did for this cartridge's translated (CAD-PORT) layouts, and the projects it made editable
+const shortId=id=>String(id).split('/').pop();
+function translated(r){const c=r.cadPort;let t='';
+  if(r.failed)t+=' '+r.failed+' capture'+(r.failed===1?'':'s')+' failed ('+r.failures[0]+').';
+  if(!c)return t;if(c.error)return t+' Translated layouts: '+c.error+'.';if(c.note)return t+' Translated layouts: '+c.note+'.';
+  const gained=(c.projects||[]).filter(p=>p.gainedPages>0);
+  if(gained.length){state.open={pack:c.packSha256,projects:gained.map(p=>({definition:p.definition,files:p.files,pages:p.pages}))};
+    t+=' Translated layouts: '+gained.map(p=>p.gainedPages+' page'+(p.gainedPages===1?'':'s')+' of '+shortId(p.definition)).join(', ')+' now drawn with graphics captured from the game (editable in the library).';}
+  else t+=' Translated layouts: no page gained graphics ('+c.editablePages+' editable page'+(c.editablePages===1?'':'s')+' in all).';
+  return t;}
+async function openTranslated(pack,file){const L=services.ResourceLibrary,list=await L.list({pack,limit:100000}),e=list.items.find(x=>x.loads&&(x.path===file||String(x.path).endsWith(file)));
+  if(!e){state.message='The project '+file+' is not in the library any more; run the recovery again.';render();return;}
+  const r=await window.Forge.commands.run('library.openProject',{id:e.id});if(!r.ok){state.message='The project could not be opened: '+r.error.message;render();}}
 const name=sha=>cartridges().find(c=>c.sha256===sha)?.name||'cartridge.nes';
 const start=mode=>act(async()=>R.run(await bytesOf(state.sha),name(state.sha),{mode}));
 function stopNow(){}
@@ -49,6 +65,7 @@ function render(){
     button('Cancel','Stop the running recovery; what it found is kept',()=>{R.cancel(state.sha);render();},!running));
   body.append(b1,b2);
   if(state.message)body.appendChild(el('div','recoveryMessage',state.message));
+  if(state.open){const o=el('div','recoveryOpen');o.className='rc-row';const pack=state.open.pack;for(const p of state.open.projects)p.files.forEach((f,k)=>o.appendChild(button('Open '+shortId(p.definition)+(p.files.length>1?' part '+(k+1):''),'Open the translated layout project '+f+' in the editor',()=>void openTranslated(pack,f))));body.appendChild(o);}
   const l=state.ledger;
   if(!l){body.appendChild(el('div',null,'Not investigated by recovery yet. Earlier imports and investigations are counted in the reconstruction report.'));}
   else{

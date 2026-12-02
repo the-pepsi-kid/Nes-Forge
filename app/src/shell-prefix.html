@@ -333,8 +333,10 @@ input[type=file]{display:none}
 <label><input type="checkbox" id="oGrid" onchange="render()"> Grid</label>
 <label><input type="checkbox" id="oAttr" onchange="render()"> Attr</label>
 <label><input type="checkbox" id="oMeta" onchange="render()"> Meta</label>
+<label title="Translated pages: shade the padding outside the recovered page and mark palette quadrants the translation does not state"><input type="checkbox" id="oBounds" onchange="render()" checked> Bounds</label>
 <label>Zoom:<select id="oZoom" onchange="render()"><option value="2">2x</option><option value="3" selected>3x</option><option value="4">4x</option></select></label>
-<button class="upload-btn" onclick="document.getElementById('fileIn').click()">&#x1F4C2; Upload Image</button>
+<button class="upload-btn" title="Optimize an image in Image Studio" onclick="document.getElementById('fileIn').click()">&#x1F4C2; Upload Image</button>
+<button class="upload-btn" id="imageStudioButton" title="Edit the current artwork scene" onclick="Forge.services.ImageStudio.open()">Image Studio</button>
 <button class="upload-btn" onclick="document.getElementById('zipIn').click()" style="background:#1a2a3a;border-color:#2a5a7a;color:#7abdf5">&#x1F4E6; Load .zip Pack</button>
 <button class="export-btn" onclick="exportAll()">&#x1F4BE; Export</button>
 <button class="export-btn" onclick="buildNesRom()" style="background:#2a1a1a;border-color:#6a3a3a;color:#f5a07a">&#x1F3AE; Build .NES ROM</button>
@@ -355,6 +357,9 @@ input[type=file]{display:none}
 <button class="copy-btn" id="copyBtn" onclick="copyTile()" title="Ctrl+C">&#x2398; Copy</button>
 <button class="paste-btn" id="pasteBtn" onclick="pasteTile()" disabled title="Ctrl+V">&#x2399; Paste</button>
 <input type="file" id="fileIn" accept="image/*" onchange="handleUpload(event)">
+<input type="file" id="quickImageIn" accept="image/*" onchange="handleUpload(event,true)">
+<input type="file" id="nativeRasterIn" accept="image/*" onchange="Forge.services.NativeArt.importSource(event)">
+<input type="file" id="nativeJointIn" accept="image/*" onchange="Forge.services.NativeArtPalette.importSource(event)">
 <input type="file" id="zipIn" accept=".zip" onchange="handleZipUpload(event)">
 <div class="project-bar">
 <span id="projName" title="Project name">Untitled</span>

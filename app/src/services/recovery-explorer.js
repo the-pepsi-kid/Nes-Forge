@@ -63,6 +63,11 @@ function fail(m){throw Error('Recovery explorer: '+m);}
 // where a run may drive the emulator: a sandboxed copy of the editor, or a worker page that declared itself
 function allowedHere(){return !!(services.ExperimentSandboxAgent?.inSandbox?.()||window.__forgeAgentLabPage===true);}
 // ---------- what the machine shows now ----------
+// what the PPU holds for the frame being displayed: logical nametables, the background pattern table (CHR RAM bytes, or
+// where its 1 KiB windows sit in CHR ROM) and the background palette. Taken at the entry of the game's NMI handler, it is
+// what the frame showed (recovery runs and gameplay recording both take it there)
+function displayedNow(){const nt=new Uint8Array(4096);for(let a=0;a<4096;a++)nt[a]=emu.vram[ppuMirror(a)%emu.vram.length];const bg=emu.ppuCtrl&16?4096:0;
+  return {frame:emu.frameCount,nametables:nt,palette:Array.from(emu.palRam.subarray(0,16)),bgTable:bg,chr:emu.hasChrRam?emu.chrRam.slice(bg,bg+4096):null,chrOffsets:emu.hasChrRam?null:[0,1,2,3].map(k=>{const a=bg+k*1024;return emu.mapper===4?(emu.chrPages?.[a>>10]||0):(a<4096?emu.chrBank0:emu.chrBank1)+(a&4095);})};}
 function sample(){
   const vram=emu.vram,nts=vram.length>=4096?4:2,blocks=[];
   for(let n=0;n<nts;n++){const base=n*1024;
@@ -94,12 +99,36 @@ async function run(opts={}){
   const t0=performance.now(),random=rng(opts.seed||0x5eed),known={blocks:new Set(opts.known?.blocks||[]),tiles:new Set(opts.known?.tiles||[]),banks:new Set((opts.known?.banks||[]).map(Number)),palettes:new Set(opts.known?.palettes||[]),sprites:new Set(opts.known?.sprites||[])};
   const before={blocks:known.blocks.size,tiles:known.tiles.size,banks:known.banks.size,palettes:known.palettes.size,sprites:known.sprites.size};
   let mask=0,frames=0,stateBytes=0,steps=0,stall=0,stopReason=null,prevStepOuter=null;const seenScreens=new Set(opts.known?.screens||[]);
-  const prevJoy=emuReadJoyState;emuReadJoyState=function(){return mask;};
+  const prevJoy=emuReadJoyState;
   const cells=new Map(),observations=[],transitions=[];
-  const sizeOf=s=>{let n=0;const walk=v=>{if(v&&typeof v==='object'){if(ArrayBuffer.isView(v))n+=v.byteLength;else for(const x of Object.values(v))walk(x);}else n+=8;};walk(s.emu);return n+4096;};
-  const addCell=(key,state,path,parent,label,pal=null,depth=0)=>{if(cells.has(key))return cells.get(key);const c={key,state,path,parent,label,pal,depth,visits:0,found:0,born:steps};stateBytes+=sizeOf(state);cells.set(key,c);return c;};
-  const step=async(n,maskOf)=>{for(let f=0;f<n;f++){mask=maskOf(f);emuRunFrame();frames++;if((f&15)===15&&performance.now()-chunk>12){mask=0;await new Promise(r=>setTimeout(r,0));chunk=performance.now();}}mask=0;};
-  let chunk=performance.now();
+  const archiveCell=({key,state,path,parent,label,pal,depth})=>({key,state,path,parent,label,pal,depth});
+  const encoder=new TextEncoder();
+  const addCell=(key,state,path,parent,label,pal=null,depth=0)=>{
+    if(cells.has(key)||cells.size>=budget.cells)return null;
+    const c={key,state,path,parent,label,pal,depth,visits:0,found:0,born:steps};
+    const size=encoder.encode(encodeArchive(archiveCell(c))).length+1; // Include each cell's separator.
+    if(stateBytes+size>budget.stateBytes)return null;
+    stateBytes+=size;cells.set(key,c);return c;
+  };
+  let chunk=performance.now(),externalStop=opts.pollStop?await opts.pollStop():null;
+  const controlStop=()=>opts.shouldStop?.()||externalStop||
+    (performance.now()-t0>=budget.wallMs?'time budget ('+budget.wallMs+' ms) exhausted':null);
+  const limit=()=>controlStop()||(frames>=budget.frames?'frame budget ('+budget.frames+' frames) exhausted':
+    observations.length>=budget.observations?'observation budget ('+budget.observations+') reached':null);
+  const progress=()=>opts.onProgress?.({steps,frames,cells:cells.size,observations:observations.length,ms:Math.round(performance.now()-t0)});
+  const step=async(n,maskOf)=>{
+    let played=0;
+    for(;played<n&&!limit();played++){
+      mask=maskOf(played);emuRunFrame();frames++;
+      if(performance.now()-chunk>12){
+        mask=0;await new Promise(r=>setTimeout(r,0));
+        if(opts.pollStop)externalStop=await opts.pollStop();
+        chunk=performance.now();
+      }
+    }
+    mask=0;return played;
+  };
+  emuReadJoyState=function(){return mask;};
   try{
     // translated layouts (CAD-PORT) of this game: each observation says which of their screens it shows
     const cadPort=[];if(opts.cadPort?.game&&window.CadPortCatalog&&window.CadPortDecoders){const D=window.CadPortDecoders,g=window.CadPortCatalog.games.find(x=>x.folder===opts.cadPort.game);
@@ -107,14 +136,13 @@ async function run(opts={}){
     // what the frame displayed: the nametables, background CHR and palette at the entry of the game's NMI handler (by
     // the end of the emulated frame the handler has often started writing the next frame's data)
     let displayed=null,nmiTarget=-1;const vectorOf=()=>{try{return cpuRead(0xfffa)|(cpuRead(0xfffb)<<8);}catch(_){return -1;}};
-    const snapDisplayed=()=>{const nt=new Uint8Array(4096);for(let a=0;a<4096;a++)nt[a]=emu.vram[ppuMirror(a)%emu.vram.length];const bg=emu.ppuCtrl&16?4096:0;
-      displayed={frame:emu.frameCount,nametables:nt,palette:Array.from(emu.palRam.subarray(0,16)),bgTable:bg,chr:emu.hasChrRam?emu.chrRam.slice(bg,bg+4096):null,chrOffsets:emu.hasChrRam?null:[0,1,2,3].map(k=>{const a=bg+k*1024;return emu.mapper===4?(emu.chrPages?.[a>>10]||0):(a<4096?emu.chrBank0:emu.chrBank1)+(a&4095);})};};
+    const snapDisplayed=()=>{displayed=displayedNow();};
     const prevStep=cadPort.length?cpuStepRaw:null;prevStepOuter=prevStep;
     if(prevStep)cpuStepRaw=function(...args){if((emu.PC&0xffff)===nmiTarget)snapDisplayed();return prevStep.apply(this,args);};
     const logicalNametables=()=>displayed?displayed.nametables:(()=>{const nt=new Uint8Array(4096);for(let a=0;a<4096;a++)nt[a]=emu.vram[ppuMirror(a)%emu.vram.length];return nt;})();
     const matchLayouts=()=>{if(!cadPort.length)return null;nmiTarget=vectorOf();const nt=logicalNametables(),out=[];for(const c of cadPort){let m=[];try{m=window.CadPortDecoders.observeScreens(nt,c.projections);}catch(_){m=[];}for(const h of m)out.push({definition:c.id,screen:h.screen,matched:h.matched,compared:h.compared});}return out;};
     const observe=async(why,cell,s,macro)=>{
-      if(observations.length>=budget.observations)return null;
+      if(controlStop()||observations.length>=budget.observations)return null;
       let record=null;
       if(opts.capture!==false&&services.FrameEvidence?.capture){try{record=await services.FrameEvidence.capture({label:'recovery: '+why.join(', '),links:false,scene:true,pixels:!!opts.pixels});}catch(e){record={error:String(e.message||e)};}}
       const layouts=s.layouts||matchLayouts(),o={index:observations.length,frame:emu.frameCount,why,cell:cell.key,from:cell.label,macro,path:cell.path,scroll:s.scroll,palette:s.pal,banks:s.banks,newTiles:s.newTiles,record,layouts,
@@ -133,29 +161,39 @@ async function run(opts={}){
     // the starting points: a resumed archive, the ledger's seeds, or a cold boot
     if(opts.archive?.cells?.length){for(const c of opts.archive.cells)addCell(c.key,c.state,c.path,c.parent,c.label,c.pal||null,c.depth||0);steps=opts.archive.steps||0;}
     for(const s of opts.seeds||[])addCell('seed:'+s.label,s.state,s.path||null,null,s.label);
-    const scripted=[];
+    let coldBoot=false;
     if(!cells.size){
       if(!(opts.rom instanceof Uint8Array))fail('a first run needs the cartridge');
+      coldBoot=true;
       const boots=(opts.boots||BOOTS.map((_,i)=>i)).map(b=>typeof b==='number'?{index:b,...BOOTS[b]}:{index:-1,...b});
       for(const boot of boots){
+        if(limit())break;
         load(opts.rom,'recovery');
+        displayed=null;nmiTarget=cadPort.length?vectorOf():-1;
         const total=framesOf(boot.steps);let prevCell=null,prevScroll=null,prevPal=null;
-        for(let f=0;f<total;f+=30){const n=Math.min(30,total-f);await step(n,x=>scriptMask(boot.steps,f+x));
-          const seg=boot.index>=0?['script',boot.index,f+n]:['input',boot.steps,f+n],s=sample();
-          if(f+n>=120&&!cells.has(s.cell)&&cells.size<budget.cells){const c=addCell(s.cell,T.machineState(),[seg],prevCell,boot.label+' · frame '+(f+n),s.pal,f+n);transitions.push({from:prevCell,to:c.key,macro:boot.label,scroll:s.scroll,fromScroll:prevScroll,fromPal:prevPal,toPal:s.pal,depth:f+n});prevCell=c.key;}prevScroll=s.scroll;prevPal=s.pal;
-          scripted.push({s,cell:cells.get(s.cell)||{key:'script',label:boot.label,path:[seg]},boot:boot.label,path:[seg]});
-          const e=evaluate(s);if(e.why.length){const o=await observe(e.why,cells.get(s.cell)||{key:s.cell,label:boot.label},s,boot.label);if(o)o.path=[seg];}e.commit();
-          if(frames>=budget.frames||performance.now()-t0>=budget.wallMs)break;}
+        for(let f=0;f<total&&!limit();){
+          const played=await step(Math.min(30,total-f),x=>scriptMask(boot.steps,f+x));
+          if(!played||controlStop())break;
+          f+=played;
+          const seg=boot.index>=0?['script',boot.index,f]:['input',boot.steps,f],s=sample();
+          if(f>=120&&!cells.has(s.cell)&&cells.size<budget.cells&&stateBytes<budget.stateBytes){
+            const c=addCell(s.cell,T.machineState(),[seg],prevCell,boot.label+' · frame '+f,s.pal,f);
+            if(c){transitions.push({from:prevCell,to:c.key,macro:boot.label,scroll:s.scroll,fromScroll:prevScroll,fromPal:prevPal,toPal:s.pal,depth:f});prevCell=c.key;}
+          }
+          prevScroll=s.scroll;prevPal=s.pal;
+          const e=evaluate(s);
+          if(e.why.length){const o=await observe(e.why,cells.get(s.cell)||{key:s.cell,label:boot.label},s,boot.label);if(o)o.path=[seg];}
+          if(!controlStop())e.commit();
+          progress();
+        }
       }
     }else if(opts.rom instanceof Uint8Array&&!emu.loaded){load(opts.rom,'recovery');}
     hold();
-    if(!cells.size)fail('no starting state: the boot scripts reached nothing within the budget');
-    if(!scripted.length){const first=[...cells.values()][0];T.applyMachineState(first.state);const s=sample(),e=evaluate(s);if(e.why.length)await observe(e.why,first,s,null);e.commit();}
-    while(true){
-      if(opts.shouldStop?.()){stopReason=opts.shouldStop();break;}
-      if(frames>=budget.frames){stopReason='frame budget ('+budget.frames+' frames) exhausted';break;}
-      if(performance.now()-t0>=budget.wallMs){stopReason='time budget ('+Math.round(budget.wallMs/1000)+' s) exhausted';break;}
-      if(observations.length>=budget.observations){stopReason='observation budget ('+budget.observations+') reached';break;}
+    stopReason=limit();
+    if(!stopReason&&!cells.size)stopReason='no starting state: the boot scripts reached nothing within the budget';
+    if(!stopReason&&!coldBoot){const first=[...cells.values()][0];T.applyMachineState(first.state);const s=sample(),e=evaluate(s);if(e.why.length)await observe(e.why,first,s,null);if(!controlStop())e.commit();}
+    while(!stopReason){
+      stopReason=limit();if(stopReason)break;
       if(stall>=budget.stall){stopReason='converged: '+stall+' steps in a row found nothing new from '+cells.size+' states (not a proof that nothing is left)';break;}
       // choose a cell: rarely visited and recently productive cells first
       const list=[...cells.values()];let total=0;const w=list.map(c=>{const v=(1/Math.sqrt(c.visits+1))*(1+c.found)*(c.born>steps-50?1.5:1);total+=v;return v;});
@@ -164,33 +202,47 @@ async function run(opts={}){
       const mi=Math.floor(random()*MACROS.length),[name,len,fn]=MACROS[mi],seed=Math.floor(random()*2**31),r=rng(seed);let held=0,until=0;
       const maskOf=name==='random'?f=>{if(f>=until){held=Math.floor(r()*256)&~(BTN.Select);if((held&48)===48)held&=~32;if((held&192)===192)held&=~64;until=f+8+Math.floor(r()*16);}return held;}:fn;
       let found=false,last=cell,lastScroll=null,lastPal=null;
-      for(let seg=0;seg<len;seg+=30){
-        await step(Math.min(30,len-seg),f=>maskOf(f+seg));
-        const s=sample(),e=evaluate(s),path=[...(cell.path||[]),[mi,seed,seg+Math.min(30,len-seg)]];
-        if(!cells.has(s.cell)&&cells.size<budget.cells&&stateBytes<budget.stateBytes){const c=addCell(s.cell,T.machineState(),cell.path?path:null,cell.key,name+' from '+cell.label,s.pal,(cell.depth||0)+seg+30);transitions.push({from:last.key,to:c.key,macro:name,scroll:s.scroll,fromScroll:lastScroll,fromPal:lastPal??cell.pal,toPal:s.pal,depth:(cell.depth||0)+seg+30});last=c;}
+      displayed=null;nmiTarget=cadPort.length?vectorOf():-1;
+      for(let seg=0;seg<len&&!limit();){
+        const played=await step(Math.min(30,len-seg),f=>maskOf(f+seg));
+        if(!played||controlStop())break;
+        seg+=played;
+        const s=sample(),e=evaluate(s),path=[...(cell.path||[]),[mi,seed,seg]],depth=(cell.depth||0)+seg;
+        if(!cells.has(s.cell)&&cells.size<budget.cells&&stateBytes<budget.stateBytes){
+          const c=addCell(s.cell,T.machineState(),cell.path?path:null,cell.key,name+' from '+cell.label,s.pal,depth);
+          if(c){transitions.push({from:last.key,to:c.key,macro:name,scroll:s.scroll,fromScroll:lastScroll,fromPal:lastPal??cell.pal,toPal:s.pal,depth});last=c;}
+        }
         lastPal=s.pal;
-        if(e.why.length){const o=await observe(e.why,cells.get(s.cell)||cell,s,name);e.commit();found=true;if(o)o.path=cell.path?path:null;}
+        if(e.why.length){const o=await observe(e.why,cells.get(s.cell)||cell,s,name);if(!controlStop())e.commit();found=true;if(o)o.path=cell.path?path:null;}
         lastScroll=s.scroll;
       }
       if(found){cell.found++;stall=0;}else stall++;
-      if(cells.size>=budget.cells&&stateBytes>=budget.stateBytes){stopReason='state budget reached';break;}
-      opts.onProgress?.({steps,frames,cells:cells.size,observations:observations.length,ms:Math.round(performance.now()-t0)});
+      stopReason=limit();
+      if(!stopReason&&cells.size>=budget.cells&&stateBytes>=budget.stateBytes)stopReason='state budget reached';
+      progress();
     }
   }finally{emuReadJoyState=prevJoy;mask=0;if(prevStepOuter)cpuStepRaw=prevStepOuter;}
   const gained={blocks:known.blocks.size-before.blocks,tiles:known.tiles.size-before.tiles,banks:known.banks.size-before.banks,palettes:known.palettes.size-before.palettes,sprites:known.sprites.size-before.sprites};
-  return {format:'NESForgeRecoveryRun',version:1,stopReason,steps,frames,ms:Math.round(performance.now()-t0),budget,cells:cells.size,stateBytes,gained,observations,transitions:transitions.slice(-2000),
+  const stopCode=stopReason.startsWith('frame budget')?'frame-limit':
+    /^(time budget|job time budget)/.test(stopReason)?'wall-limit':
+    stopReason.startsWith('observation budget')?'observation-limit':
+    stopReason.startsWith('state budget')?'state-limit':
+    stopReason.startsWith('converged')?'converged':
+    stopReason.startsWith('no starting state')?'no-starting-state':'control';
+  return {format:'NESForgeRecoveryRun',version:1,stopReason,stopCode,steps,frames,ms:Math.round(performance.now()-t0),budget,cells:cells.size,stateBytes,gained,observations,transitions:transitions.slice(-2000),
     known:{blocks:[...known.blocks],tiles:[...known.tiles],banks:[...known.banks],palettes:[...known.palettes],sprites:[...known.sprites],screens:[...seenScreens]},
-    archive:{steps,cells:[...cells.values()].map(c=>({key:c.key,state:c.state,path:c.path,parent:c.parent,label:c.label,pal:c.pal,depth:c.depth}))}};
+    archive:{steps,cells:[...cells.values()].map(archiveCell)}};
 }
 // ---------- exact replay of an input path from power-on (for tracing) ----------
 // path: [['script', bootIndex, frames] or ['input', steps, frames], then [macroIndex, seed, framesPlayed], ...]
-async function replay(rom,path,{onFrame=null,loaded=false}={}){
+async function replay(rom,path,{onFrame=null,loaded=false,shouldStop=null}={}){
   if(!allowedHere())fail('replays run only in an isolated copy of the editor');
   if(!loaded)load(rom,'recovery replay');else hold();
   let mask=0;const prevJoy=emuReadJoyState;emuReadJoyState=function(){return mask;};let chunk=performance.now();
-  const play=async(n,maskOf)=>{for(let f=0;f<n;f++){mask=maskOf(f);emuRunFrame();onFrame?.();if((f&15)===15&&performance.now()-chunk>12){mask=0;await new Promise(r=>setTimeout(r,0));chunk=performance.now();}}mask=0;};
+  const play=async(n,maskOf)=>{for(let f=0;f<n&&!shouldStop?.();f++){mask=maskOf(f);emuRunFrame();onFrame?.();if((f&15)===15&&performance.now()-chunk>12){mask=0;await new Promise(r=>setTimeout(r,0));chunk=performance.now();}}mask=0;};
   try{
     for(const seg of path){
+      if(shouldStop?.())break;
       if(seg[0]==='script'){const steps=BOOTS[seg[1]].steps;await play(seg[2],f=>scriptMask(steps,f));continue;}
       if(seg[0]==='input'){const steps=seg[1];await play(seg[2],f=>scriptMask(steps,f));continue;}
       const [mi,seed,count]=seg,[name,,fn]=MACROS[mi],r=rng(seed);let held=0,until=0;
@@ -204,5 +256,5 @@ async function replay(rom,path,{onFrame=null,loaded=false}={}){
 function encodeArchive(value){return JSON.stringify(value,(k,v)=>{if(ArrayBuffer.isView(v)){let s='';const b=new Uint8Array(v.buffer,v.byteOffset,v.byteLength);for(let i=0;i<b.length;i+=0x8000)s+=String.fromCharCode.apply(null,b.subarray(i,i+0x8000));return {__typed:v.constructor.name,b64:btoa(s)};}return v;});}
 function decodeArchive(text){const T={Uint8Array,Uint8ClampedArray,Uint16Array,Uint32Array,Int8Array,Int16Array,Int32Array,Float32Array,Float64Array};
   return JSON.parse(text,(k,v)=>{if(v&&typeof v==='object'&&v.__typed&&T[v.__typed]){const s=atob(v.b64),b=new Uint8Array(s.length);for(let i=0;i<s.length;i++)b[i]=s.charCodeAt(i);return new T[v.__typed](b.buffer,0,b.length/T[v.__typed].BYTES_PER_ELEMENT);}return v;});}
-services.RecoveryExplorer=Object.freeze({encodeArchive,decodeArchive,BTN,MACROS:MACROS.map(m=>m[0]),BOOTS:BOOTS.map(b=>b.label),run,replay,sample,allowedHere});
+services.RecoveryExplorer=Object.freeze({encodeArchive,decodeArchive,BTN,MACROS:MACROS.map(m=>m[0]),BOOTS:BOOTS.map(b=>b.label),run,replay,sample,displayedNow,allowedHere});
 })();

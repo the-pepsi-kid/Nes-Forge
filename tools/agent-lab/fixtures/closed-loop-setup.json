@@ -1,0 +1,11 @@
+{
+  "format": "NESForgeCapturePlan",
+  "version": 1,
+  "name": "Agent Lab authored fixture setup",
+  "match": {"sha256": ["91faa45ceefd32b1288e1b276777eb77d4ada6e5a3a28fdf6d08c65505c844b2"]},
+  "targets": [
+    {"label": "Authored fixture checkpoint",
+     "explore": {"mode": "continue", "from": null, "seed": 7,
+                 "budget": {"frames": 60, "wallMs": 20000, "observations": 20, "cells": 10, "stateBytes": 50331648, "stall": 60}}}
+  ]
+}

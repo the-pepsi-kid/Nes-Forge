@@ -69,31 +69,38 @@ async function run(bytes,name,{mode='continue',budget=null,seed=null,onProgress=
   const m=MODES[mode]||fail('unknown mode '+mode);
   const l=await ledgerFor(bytes,name),sha=l.sha256;if(active.has(sha))fail(l.name+' is already being recovered');
   if(!services.ExperimentSandbox?.available?.())fail('isolation is not available in this document (the sandbox needs the standalone build)');
-  const archive=await readArchive(sha),resume=mode!=='retry'||true;
   const controller={aborted:false,listeners:[],addEventListener(t,fn){this.listeners.push(fn);},abort(){if(this.aborted)return;this.aborted=true;for(const fn of this.listeners)fn();}};
-  const r={mode,controller,intent:null,progress:null,started:now()};active.set(sha,r);emit();
-  const inv={id:'run-'+now().toString(36),mode,label:m.label,started:now(),budget:{...m.budget,...(budget||{})},resumedFrom:archive?.cells?.length||0,state:'running'};
-  l.investigations.push(inv);l.state=l.state==='not recovered'?'in progress':l.state;await save(l);
-  let session=null,result=null;
+  const r={mode,controller,intent:null,progress:null,started:now(),accepting:true};active.set(sha,r);emit();
   try{
-    session=await services.ExperimentSandbox.open();
-    const request={romSha:sha,rom:bytes,trace:m.trace&&l.cartridge.chrRam?{maxReplays:mode==='deep'?6:3,maxFrames:60000}:null,
-      explore:{budget:inv.budget,seed:seed??((l.revision*2654435761)>>>0)^l.investigations.length,known:l.known,archive:resume&&archive?{cells:archive.cells,steps:archive.steps}:null,capture:true,pixels:true,cadPort:cadPortOf(bytes,name)}};
-    result=await session.run(request,{signal:controller,hardCancelMs:60000,onProgress:p=>{r.progress=p;onProgress?.(p);emit();}});
-  }finally{session?.close?.('recovery run finished');}
-  const out=await absorb(l,inv,result,r.intent);
-  // translated layouts (CAD-PORT) pick up the graphics the run captured: their pack is rebuilt and replaces the old one
-  try{if(out.registered&&services.CadPortRecovery?.recognize?.(bytes,name)?.recognized){const c=await services.CadPortRecovery.register(bytes,name,{quiet:true});
-    out.cadPort={screens:c.screens,withGraphics:c.withGraphics,editable:c.editable,editablePages:c.editablePages,capturedGraphics:c.capturedGraphics,already:!!c.already};
-    inv.cadPort=out.cadPort;await save(l);}}catch(e){out.cadPort={error:String(e.message||e)};}
-  active.delete(sha);emit();return out;
+    const archive=await readArchive(sha);
+    const inv={id:'run-'+now().toString(36),mode,label:m.label,started:now(),budget:{...m.budget,...(budget||{})},resumedFrom:archive?.cells?.length||0,state:'running'};
+    l.investigations.push(inv);l.state=l.state==='not recovered'?'in progress':l.state;await save(l);
+    let session=null,result=null;
+    try{
+      session=await services.ExperimentSandbox.open();
+      const request={romSha:sha,rom:bytes,trace:m.trace&&l.cartridge.chrRam?{maxReplays:mode==='deep'?6:3,maxFrames:60000}:null,
+        explore:{budget:inv.budget,seed:seed??((l.revision*2654435761)>>>0)^l.investigations.length,known:l.known,archive:archive?{cells:archive.cells,steps:archive.steps}:null,capture:true,pixels:true,cadPort:cadPortOf(bytes,name)}};
+      result=await session.run(request,{signal:controller,hardCancelMs:60000,onProgress:p=>{r.progress=p;onProgress?.(p);emit();}});
+    }catch(error){result={stopReason:String(error?.message||error)};}
+    finally{session?.close?.('recovery run finished');}
+    const out=await absorb(l,inv,result,r);
+    // Rebuild translated layouts against the newly committed local evidence.
+    try{if(out.registered&&services.CadPortRecovery?.recognize?.(bytes,name)?.recognized){const c=await services.CadPortRecovery.register(bytes,name,{quiet:true});
+      out.cadPort=cadPortSummary(c);inv.cadPort=out.cadPort;await save(l);}}
+    catch(e){out.cadPort={error:'the translated layouts could not be rebuilt with the captured graphics: '+String(e.message||e)};try{console.warn('Recovery: '+out.cadPort.error);}catch(_){}try{inv.cadPort=out.cadPort;await save(l);}catch(_){}}
+    return out;
+  }finally{active.delete(sha);emit();}
 }
 // the translated layouts this cartridge is recognized for, so a run can say which of their screens it saw
 function cadPortOf(bytes,name){try{const r=services.CadPortRecovery?.recognize?.(bytes,name);if(!r?.recognized)return null;return {game:r.game,definitions:r.definitions.filter(d=>d.structural!=='contradicted'&&!d.native).map(d=>d.id)};}catch(_){return null;}}
 // what a run found goes into the library (through FrameEvidence.registerFrame) and the ledger
-async function absorb(l,inv,result,intent){
+async function absorb(l,inv,result,control){
+  const settle=()=>{
+    control.accepting=false;
+    if(control.intent){inv.state=control.intent==='pause'?'paused':'cancelled';inv.stopReason=control.intent==='pause'?'paused by the user':'cancelled by the user';}
+  };
   inv.ended=now();
-  if(!result||result.outcome!=='completed'){inv.state='failed';inv.stopReason=result?.stopReason||'the sandbox returned nothing';l.blockers.push({kind:'run failed',detail:inv.stopReason,at:now()});await save(l);return {ledger:summary(l),run:inv};}
+  if(!result||result.outcome!=='completed'){inv.state='failed';inv.stopReason=result?.stopReason||'the sandbox returned nothing';settle();if(inv.state==='failed')l.blockers.push({kind:'run failed',detail:inv.stopReason,at:now()});await save(l);return {ledger:summary(l),run:inv};}
   const x=result.explore,registered=[];
   for(const o of x.observations){
     const rec=o.record;if(!rec||rec.error||!rec.digests){inv.unrecorded=(inv.unrecorded||0)+1;continue;}
@@ -110,14 +117,14 @@ async function absorb(l,inv,result,intent){
   l.observations.push(...registered);
   l.known=x.known;
   await writeArchive({sha256:l.sha256,updated:now(),steps:x.archive.steps,cells:x.archive.cells});
-  Object.assign(inv,{state:intent==='pause'?'paused':intent==='cancel'?'cancelled':'finished',stopReason:intent?(intent==='pause'?'paused by the user':'cancelled by the user'):x.stopReason,
-    frames:x.frames,ms:x.ms,steps:x.steps,cells:x.cells,gained:x.gained,recorded:registered.length,traced:(x.traces||[]).filter(t=>!t.error).length,transitions:x.transitions.length});
+  Object.assign(inv,{state:'finished',stopReason:x.stopReason,
+    stopCode:x.stopCode,frames:x.frames,explorationFrames:x.explorationFrames,traceFrames:x.traceFrames,ms:x.ms,steps:x.steps,cells:x.cells,gained:x.gained,recorded:registered.length,traced:(x.traces||[]).filter(t=>!t.error).length,transitions:x.transitions.length});
   l.transitions=(l.transitions||[]).concat(x.transitions.map(t=>({...t,run:inv.id}))).slice(-4000);
   l.state='in progress';
-  await refreshNext(l);await save(l);
+  await refreshNext(l);settle();await save(l);
   return {ledger:summary(l),run:inv,registered:registered.length};
 }
-function stop(sha,intent){const r=active.get(sha);if(!r)return false;r.intent=intent;r.controller.abort();emit();return true;}
+function stop(sha,intent){const r=active.get(sha);if(!r?.accepting)return false;if(r.intent!=='cancel')r.intent=intent;r.controller.abort();emit();return true;}
 // ---------- the user's own emulator: its current state, and gameplay ----------
 async function current({label='current emulator state'}={}){
   if(typeof emu==='undefined'||!emu.loaded)fail('load the ROM in the emulator first');
@@ -135,36 +142,89 @@ async function current({label='current emulator state'}={}){
 }
 function mergeKnown(l,s){const add=(k,v)=>{const set=new Set(l.known[k]);for(const x of v)set.add(x);l.known[k]=[...set];};add('blocks',s.blocks);add('tiles',s.tiles);add('banks',s.banks);add('palettes',[s.pal]);add('sprites',s.sprites);}
 // gameplay recording: while the user plays, new situations become observations and starting points; inputs from
-// power-on (when the recording starts at power-on) make them replayable and traceable
-const rec={on:false,sha:null,ledger:null,inputs:[],fromPowerOn:false,startFrame:0,lastSample:0,observations:0,seeds:0,banks:[],queue:Promise.resolve(),prevBanks:null,transitions:0,stats:null};
+// power-on (when the recording starts at power-on) make them replayable and traceable.
+// Slice 0: gameplay frames also say which translated (CAD-PORT) screens they show, from the display state at the entry of
+// the game's NMI handler (as recovery runs do; by the end of a frame some games, Battletoads among them, have started
+// writing the next frame). Those snapshots go to the displayed-state store, and when the recording stops the translated
+// layouts are rebuilt with them, so their pages get the graphics the game drew them with.
+const rec={on:false,sha:null,ledger:null,inputs:[],fromPowerOn:false,startFrame:0,lastSample:0,observations:0,seeds:0,banks:[],queue:Promise.resolve(),prevBanks:null,transitions:0,stats:null,
+  bytes:null,name:null,session:null,cad:[],displayed:null,nmiTarget:-1,hook:null,prevStep:null,seenScreens:new Set(),entries:new Set(),pending:false,duplicates:0,failed:0,failures:[],stored:0,screensSeen:[]};
+const nmiVector=()=>{try{return cpuRead(0xfffa)|(cpuRead(0xfffb)<<8);}catch(_){return -1;}};
+// the translated layouts of the recorded cartridge, decoded and projected once
+function cadPortProjections(bytes,name){
+  const c=cadPortOf(bytes,name);if(!c||!window.CadPortCatalog||!window.CadPortDecoders)return [];
+  const D=window.CadPortDecoders,g=window.CadPortCatalog.games.find(x=>x.folder===c.game),out=[];
+  for(const id of c.definitions){const def=g?.definitions.find(x=>x.id===id);if(!def)continue;
+    try{const x=D.decodeAll(bytes,def);out.push({id,projections:x.screens.map(sc=>D.project(x,def,sc))});}catch(e){recordFailure('translated layout '+id+' could not be decoded: '+String(e.message||e));}}
+  return out;
+}
+function recordFailure(text){rec.failed++;if(rec.failures.length<8)rec.failures.push(text);try{console.warn('Record Gameplay for Recovery: '+text);}catch(_){}}
 async function recordGameplay(on){
-  if(!on){if(!rec.on)return {recording:false};rec.on=false;await rec.queue;const l=rec.ledger;
-    l.sessions.push({at:rec.started,ended:now(),frames:emu.frameCount-rec.startFrame,fromPowerOn:rec.fromPowerOn,observations:rec.observations,seeds:rec.seeds,bankChanges:rec.banks.length,transitions:rec.transitions,inputs:rec.fromPowerOn?rec.inputs.length:0});
-    l.investigations.push({id:'play-'+now().toString(36),mode:'gameplay',label:'Record Gameplay for Recovery',started:rec.started,ended:now(),state:'finished',stopReason:'recording stopped by the user',recorded:rec.observations,seeds:rec.seeds});
-    await refreshNext(l);await save(l);const out={recording:false,observations:rec.observations,seeds:rec.seeds,bankChanges:rec.banks.length,transitions:rec.transitions,ledger:summary(l)};rec.ledger=null;return out;}
+  if(!on){if(!rec.on)return {recording:false};rec.on=false;
+    if(rec.hook&&typeof cpuStepRaw==='function'&&cpuStepRaw===rec.hook)cpuStepRaw=rec.prevStep;rec.hook=null;rec.prevStep=null;
+    await rec.queue;const l=rec.ledger;
+    // translated layouts pick up the graphics of the screens seen while playing
+    let cadPort=null;
+    if(rec.stored&&services.CadPortRecovery?.register){try{const c=await services.CadPortRecovery.register(rec.bytes,rec.name,{quiet:true});cadPort=cadPortSummary(c);}catch(e){recordFailure('the translated layouts could not be rebuilt with the captured graphics: '+String(e.message||e));cadPort={error:rec.failures[rec.failures.length-1]};}}
+    else if(rec.cad.length)cadPort={screensSeen:0,note:'none of this cartridge\'s translated screens was on screen at a sampled frame (every 15th frame), so no graphics were captured for them'};
+    if(rec.failed)l.blockers.push({kind:'gameplay capture',detail:rec.failed+' capture'+(rec.failed===1?'':'s')+' failed: '+rec.failures.join('; '),at:now()});
+    const outcome={observations:rec.observations,seeds:rec.seeds,duplicates:rec.duplicates,displayed:rec.stored,screensSeen:rec.screensSeen.slice(),failed:rec.failed,failures:rec.failures.slice(),cadPort};
+    l.sessions.push({at:rec.started,ended:now(),frames:emu.frameCount-rec.startFrame,fromPowerOn:rec.fromPowerOn,observations:rec.observations,seeds:rec.seeds,bankChanges:rec.banks.length,transitions:rec.transitions,inputs:rec.fromPowerOn?rec.inputs.length:0,duplicates:rec.duplicates,displayed:rec.stored,failed:rec.failed});
+    const inv={id:rec.session,mode:'gameplay',label:'Record Gameplay for Recovery',started:rec.started,ended:now(),state:rec.failed&&!rec.observations?'failed':'finished',
+      stopReason:'recording stopped by the user'+(rec.failed?' ('+rec.failed+' capture'+(rec.failed===1?'':'s')+' failed: '+rec.failures[0]+')':''),recorded:rec.observations,seeds:rec.seeds,duplicates:rec.duplicates,displayed:rec.stored,screensSeen:rec.screensSeen.slice(),...(cadPort?{cadPort}:{})};
+    l.investigations.push(inv);
+    await refreshNext(l);await save(l);const out={recording:false,run:inv,registered:rec.observations,...outcome,bankChanges:rec.banks.length,transitions:rec.transitions,ledger:summary(l)};rec.ledger=null;rec.bytes=null;rec.cad=[];rec.displayed=null;return out;}
   if(typeof emu==='undefined'||!emu.loaded)fail('load the ROM in the emulator first');
   if(rec.on)return {recording:true};
-  rec.ledger=await ledgerFor(emu.lastBuiltRom,emu.romName);Object.assign(rec,{on:true,sha:rec.ledger.sha256,inputs:[],fromPowerOn:emu.frameCount<=2,startFrame:emu.frameCount,lastSample:emu.frameCount,observations:0,seeds:0,banks:[],prevBanks:null,transitions:0,started:now(),prevPal:null});
-  return {recording:true,fromPowerOn:rec.fromPowerOn};
+  rec.ledger=await ledgerFor(emu.lastBuiltRom,emu.romName);
+  Object.assign(rec,{on:true,sha:rec.ledger.sha256,inputs:[],fromPowerOn:emu.frameCount<=2,startFrame:emu.frameCount,lastSample:emu.frameCount,observations:0,seeds:0,banks:[],prevBanks:null,transitions:0,started:now(),prevPal:null,
+    bytes:emu.lastBuiltRom,name:emu.romName||'cartridge.nes',session:'play-'+now().toString(36),cad:[],displayed:null,pending:false,duplicates:0,failed:0,failures:[],stored:0,screensSeen:[],
+    entries:new Set(rec.ledger.observations.map(o=>o.entryId)),seenScreens:new Set()});
+  rec.cad=cadPortProjections(rec.bytes,rec.name);
+  if(rec.cad.length){
+    // screens whose display state is already stored are not captured again
+    try{for(const d of await displayedFor(rec.sha))for(const m of d.layouts||[])rec.seenScreens.add(m.definition+'#'+m.screen);}catch(_){}
+    if(typeof cpuStepRaw==='function'&&services.RecoveryExplorer?.displayedNow){const prev=cpuStepRaw;rec.prevStep=prev;rec.nmiTarget=nmiVector();
+      rec.hook=function(...args){if(rec.on&&(emu.PC&0xffff)===rec.nmiTarget)rec.displayed=services.RecoveryExplorer.displayedNow();return prev.apply(this,args);};cpuStepRaw=rec.hook;}}
+  return {recording:true,fromPowerOn:rec.fromPowerOn,translatedLayouts:rec.cad.map(c=>c.id)};
 }
+function cadPortSummary(c){return {screens:c.screens,withGraphics:c.withGraphics,editable:c.editable,editablePages:c.editablePages,capturedGraphics:c.capturedGraphics,already:!!c.already,packSha256:c.packSha256,gainedPages:c.gainedPages||0,
+  projects:(c.projects||[]).map(p=>({definition:p.definition,pages:p.pages,parts:p.parts,files:p.files,gainedPages:p.gainedPages,graphics:p.graphics}))};}
 function onFrame(){
   if(!rec.on||!emu.loaded)return;
   const m=typeof emuReadJoyState==='function'?emuReadJoyState():0;if(rec.fromPowerOn){const last=rec.inputs[rec.inputs.length-1];if(last&&last[0]===m)last[1]++;else rec.inputs.push([m,1]);}
   const b=(emu.mapper===4||emu.mapper===9)&&emu.prgPage?emu.prgPage.join(','):emu.prgBank0+','+emu.prgBank1+','+emu.chrBank0+','+emu.chrBank1;
   if(b!==rec.prevBanks){if(rec.prevBanks!==null&&rec.banks.length<2000)rec.banks.push([emu.frameCount,b]);rec.prevBanks=b;}
-  if(emu.frameCount-rec.lastSample<15)return;rec.lastSample=emu.frameCount;
-  const s=services.RecoveryExplorer.sample(),l=rec.ledger,why=[];
+  if(emu.frameCount-rec.lastSample<15)return;
+  // one capture at a time: while the previous one is still being written the emulator may run on, and a capture queued
+  // behind it would record a later frame (often the same one again) than the one sampled
+  if(rec.pending)return;
+  rec.lastSample=emu.frameCount;
+  const s=services.RecoveryExplorer.sample(),l=rec.ledger,why=[],frame=emu.frameCount;
   const nb=s.blocks.filter(x=>!l.known.blocks.includes(x)).length,nt=s.tiles.filter(x=>!l.known.tiles.includes(x)).length,nk=s.banks.filter(x=>!l.known.banks.includes(x));
   if(nb>=3)why.push('layout ('+nb+' new blocks)');if(nt>=8)why.push('graphics ('+nt+' new tiles)');if(nk.length)why.push('graphics (CHR banks '+nk.join(', ')+')');
   if(!l.known.palettes.includes(s.pal))why.push('palette');const ns=s.sprites.filter(x=>!l.known.sprites.includes(x)).length;if(ns>=4)why.push('sprites ('+ns+' new patterns)');
   if(rec.prevPal&&rec.prevPal!==s.pal&&nb>=8)rec.transitions++;rec.prevPal=s.pal;
+  // translated screens in what the frame displayed (the NMI-entry snapshot of this frame)
+  let layouts=null,fresh=[];const disp=rec.displayed;
+  if(rec.cad.length&&disp){rec.nmiTarget=nmiVector();layouts=[];
+    for(const c of rec.cad){let hits=[];try{hits=window.CadPortDecoders.observeScreens(disp.nametables,c.projections);}catch(_){hits=[];}for(const h of hits)layouts.push({definition:c.id,screen:h.screen,matched:h.matched,compared:h.compared});}
+    fresh=layouts.filter(x=>!rec.seenScreens.has(x.definition+'#'+x.screen));
+    if(fresh.length)why.push('translated screen'+(fresh.length===1?'':'s')+' seen ('+fresh.map(x=>x.definition.split('/').pop()+' #'+x.screen).join(', ')+')');}
   if(!why.length)return;
   mergeKnown(l,s);
   const state=services.EmulatorTimeline.machineState(),path=rec.fromPowerOn?[['input',rec.inputs.map(x=>x.slice()),emu.frameCount]]:null;
+  rec.pending=true;
   rec.queue=rec.queue.then(async()=>{try{const r=await services.FrameEvidence.capture({label:'gameplay: '+why.join(', '),links:false,scene:true,pixels:true});const e=await services.FrameEvidence.registerFrame(r);
-      l.observations.push({entryId:e.id,frame:r.frame,why:['gameplay: '+why.join(', ')],matched:r.synchronization?.state==='matched',scene:!!r.scene,digest:r.digests.all,run:'gameplay',traced:false});rec.observations++;
-      const a=(await readArchive(l.sha256))||{sha256:l.sha256,steps:0,cells:[]};if(a.cells.length<1200){a.cells.push({key:'play:'+r.digests.all.slice(0,12),state,path,parent:null,label:'your gameplay, frame '+r.frame});await writeArchive(a);rec.seeds++;}}
-    catch(_){/* a failed capture never interrupts play */}});
+      if(rec.entries.has(e.id))rec.duplicates++;
+      else{rec.entries.add(e.id);
+        l.observations.push({entryId:e.id,frame:r.frame,...(r.frame!==frame?{sampledAt:frame}:{}),why:['gameplay: '+why.join(', ')],matched:r.synchronization?.state==='matched',scene:!!r.scene,digest:r.digests.all,run:'gameplay',traced:false,...(layouts?.length?{layouts}:{})});rec.observations++;
+        const a=(await readArchive(l.sha256))||{sha256:l.sha256,steps:0,cells:[]};if(a.cells.length<1200){a.cells.push({key:'play:'+r.digests.all.slice(0,12),state,path,parent:null,label:'your gameplay, frame '+r.frame});await writeArchive(a);rec.seeds++;}}
+      // the display state of the sampled frame itself (graphics evidence for its translated screens)
+      if(fresh.length){await putDisplayed({id:l.sha256+':'+String(disp.frame).padStart(9,'0')+':'+rec.session,sha256:l.sha256,frame:disp.frame,run:rec.session,entryId:e.id,entryFrame:r.frame,layouts,nametables:disp.nametables,palette:disp.palette,bgTable:disp.bgTable,chr:disp.chr,chrOffsets:disp.chrOffsets});
+        rec.stored++;for(const x of fresh){rec.seenScreens.add(x.definition+'#'+x.screen);rec.screensSeen.push({definition:x.definition,screen:x.screen,frame:disp.frame});}}}
+    catch(err){recordFailure('frame '+frame+': '+String(err?.message||err));}
+    finally{rec.pending=false;}});
 }
 // the emulator's frame loop reports each frame while recording
 if(typeof emuRunFrame==='function'){const original=emuRunFrame;emuRunFrame=function(...args){const r=original.apply(this,args);if(rec.on)try{onFrame();}catch(_){}return r;};}
@@ -214,6 +274,34 @@ async function assess(sha){
     graphics,table,ledger:l?summary(l):null,world:l?world(l):null,
     verdict:'Not reconstructed 1:1: '+table.filter(r=>r.state==='nothing recovered').map(r=>r.category).join(', ')+(table.some(r=>r.state==='nothing recovered')?' have no recovered resources; ':'')+'a category counts as recovered here only with evidence, not because entries exist.'};
 }
+// Slice 0C: what is recovered for one cartridge, by its SHA-256, for the import workflow. A view over the ledger, the
+// reconstruction report (assess), the cartridge's translated-layout pack and its captured frames in the library; it
+// decodes, captures and stores nothing. Each resource says whether it is available (editable resources exist), partial
+// (evidence exists, nothing editable yet) or unresolved, and whether anything writes it back into the cartridge.
+async function inventory(sha,{bytes=null}={}){
+  sha=String(sha||'').toLowerCase();if(!/^[0-9a-f]{64}$/.test(sha))fail('an inventory needs the cartridge SHA-256');
+  if(bytes&&await hex256(bytes)!==sha)fail('inventory bytes do not match the cartridge SHA-256');
+  const l=await readLedger(sha),report=await assess(sha);
+  let translated=null;try{translated=await services.CadPortRecovery?.inLibrary?.(sha)||null;}catch(e){translated={error:String(e.message||e)};}
+  let frames={total:0,latest:[]};try{const r=await services.ResourceLibrary.list({shelf:sha,kind:'frame',limit:4});frames={total:r.total,latest:r.items.map(e=>({id:e.id,label:e.label||e.path}))};}catch(_){}
+  const cart=report.cartridge||(bytes?cartridgeOf(bytes):null);
+  const state=r=>r.editable?'available':r.captured||r.decoded?'partial':'unresolved';
+  const categories=report.table.map(r=>({category:r.category,state:state(r),captured:r.captured,decoded:r.decoded,editable:r.editable,verified:r.verified,writable:r.writable,basis:r.basis}));
+  // native adapters that write their resources back into this cartridge (recognized from the bytes, when given)
+  let native=null;
+  if(bytes)try{const R=services.NativeResourceProject?.recognizes?.(bytes),Lay=services.NativeLayoutProject?.recognizes?.(bytes),Cat=services.RecoveryCatalog?.info?.(sha);
+    native=R?{profile:R.id||'native resources',writes:'verified source substitutions within the original layouts (partial native resources)'}:Lay?{profile:Lay.id||'native layouts',writes:'native screen layouts (partial)'}:Cat?{profile:Cat.profile,writes:'none: source-matched recovered resources are editable copies'}:null;}catch(_){native=null;}
+  const defs=translated?.definitions||[];
+  const missingRuntimeGraphics=cart?.chrRam?defs.filter(d=>d.state==='unresolved').map(d=>d.id):[];
+  const runs=l?l.investigations.filter(i=>!['current'].includes(i.mode)):[];
+  return {format:'NESForgeRecoveryInventory',version:1,sha256:sha,name:l?.name||null,cartridge:cart,generated:now(),
+    // earlier recovery for this exact cartridge (what a reimport recognizes)
+    evidence:{runs:runs.length,lastRun:runs.slice(-1)[0]?{label:runs.slice(-1)[0].label,state:runs.slice(-1)[0].state,ended:runs.slice(-1)[0].ended||null,recorded:runs.slice(-1)[0].recorded||0}:null,
+      observations:l?.observations.length||0,frames:frames.total,editablePages:defs.reduce((n,d)=>n+d.editablePages,0),capturedPages:defs.filter(d=>d.captured).reduce((n,d)=>n+d.editablePages,0)},
+    translated,frames,categories,native,missingRuntimeGraphics,
+    source:{preserved:'The original ROM bytes are kept unchanged (SHA-256 '+sha+'). Build output is the unchanged ROM unless a native writer applies.'},
+    running:status().running.find(r=>r.sha256===sha)||null};
+}
 // world organization from runtime evidence: areas (by palette, which games change between stages and rooms), the
 // scrolling inside an area, the transitions between areas, and the order areas are first reached from power-on.
 // Only what transitions observed in this cartridge show; nothing is inferred beyond them.
@@ -257,15 +345,17 @@ function pickBytes(a){const sha=a?.sha256||services.RomImports?.last?.()?.sha256
 if(C?.register){
   for(const [mode,m] of Object.entries(MODES))
     C.register({name:'recovery.'+mode,group:'recovery',title:m.label,summary:'Runs an incremental recovery ('+m.budget.frames+' frames, '+Math.round(m.budget.wallMs/1000)+' s at most) in the isolated sandbox, starting from where earlier runs stopped, and adds what is new to the library.',
-      args:{sha256:{type:'string'},frames:{type:'number'}},run:async a=>{const {bytes,name}=pickBytes(a);return run(bytes,name,{mode,budget:a?.frames?{frames:a.frames}:null});}});
+      args:{sha256:{type:'string'},frames:{type:'int',min:1,max:m.budget.frames}},run:async a=>{const {bytes,name}=pickBytes(a);return run(bytes,name,{mode,budget:a.frames===undefined?null:{frames:a.frames}});}});
   C.register({name:'recovery.current',group:'recovery',title:'Investigate Current Emulator State',summary:'Captures what the emulator shows now (validated editable scene) into the library, and keeps the state as a starting point for the next run.',needs:'emulator',run:()=>current()});
-  C.register({name:'recovery.record',group:'recovery',title:'Record Gameplay for Recovery',summary:'While you play, new layouts, graphics, palettes and sprites are captured into the library and kept as starting points (replayable when recording starts at power-on).',args:{on:{type:'boolean'}},needs:'emulator',run:a=>recordGameplay(a?.on!==false)});
+  C.register({name:'recovery.record',group:'recovery',title:'Record Gameplay for Recovery',summary:'While you play, new layouts, graphics, palettes and sprites are captured into the library and kept as starting points (replayable when recording starts at power-on).',args:{on:{type:'bool'}},needs:'emulator',run:a=>recordGameplay(a?.on!==false)});
   C.register({name:'recovery.pause',group:'recovery',title:'Pause recovery',summary:'Stops the running recovery at its next sample; Resume continues from the same states.',args:{sha256:{type:'string'}},run:a=>({stopped:stop(a?.sha256||[...active.keys()][0],'pause')})});
   C.register({name:'recovery.cancel',group:'recovery',title:'Cancel recovery',summary:'Stops the running recovery; what it has found is kept.',args:{sha256:{type:'string'}},run:a=>({stopped:stop(a?.sha256||[...active.keys()][0],'cancel')})});
-  C.register({name:'recovery.resume',group:'recovery',title:'Resume recovery',summary:'Continues a paused recovery from its saved states.',args:{sha256:{type:'string'}},run:async a=>{const {bytes,name}=pickBytes(a);const l=await ledgerFor(bytes,name),p=l.investigations.filter(i=>i.state==='paused').slice(-1)[0];return run(bytes,name,{mode:p?.mode&&MODES[p.mode]?p.mode:'continue'});}});
+  C.register({name:'recovery.resume',group:'recovery',title:'Resume recovery',summary:'Continues a paused recovery from its saved states.',args:{sha256:{type:'string'}},run:async a=>{const {bytes,name}=pickBytes(a);const l=await ledgerFor(bytes,name),p=l.investigations.filter(i=>i.state==='paused').slice(-1)[0];return run(bytes,name,{mode:p?.mode&&MODES[p.mode]?p.mode:'continue',budget:p?.budget||null});}});
   C.register({name:'recovery.ledger',group:'recovery',title:'Recovery ledger',summary:'What is known, observed, traced and unresolved for a cartridge, every run and its stop reason, and the recommended next investigations.',args:{sha256:{type:'string'}},run:async a=>ledger(a?.sha256||(await hex256(pickBytes(a).bytes)))});
+  C.register({name:'recovery.inventory',group:'recovery',title:'Recovery inventory',summary:'Read cartridge recovery metadata by SHA-256 from this editor session and library.',args:{sha256:{type:'string',required:true}},
+    run:a=>{const sha=a.sha256.toLowerCase();return inventory(sha,{bytes:romBytes(sha)});}});
   C.register({name:'recovery.report',group:'recovery',title:'Reconstruction report',summary:'Per resource category: captured, decoded, editable, independently verified and writable, with the evidence basis.',args:{sha256:{type:'string'}},run:async a=>assess(a?.sha256||(await hex256(pickBytes(a).bytes)))});
 }
-services.RecoveryLedger=Object.freeze({MODES,CATEGORIES,run,stop,pause:sha=>stop(sha,'pause'),cancel:sha=>stop(sha,'cancel'),current,recordGameplay,recording:()=>({on:rec.on,sha256:rec.sha,observations:rec.observations,seeds:rec.seeds,fromPowerOn:rec.fromPowerOn}),
+services.RecoveryLedger=Object.freeze({MODES,CATEGORIES,run,stop,pause:sha=>stop(sha,'pause'),cancel:sha=>stop(sha,'cancel'),current,recordGameplay,inventory,recording:()=>({on:rec.on,sha256:rec.sha,observations:rec.observations,seeds:rec.seeds,fromPowerOn:rec.fromPowerOn}),
   ledger,read:readLedger,archive:readArchive,displayed:displayedFor,assess,world:async sha=>{const l=await readLedger(sha);return l?world(l):null;},status,subscribe(fn){listeners.add(fn);return()=>listeners.delete(fn);},categoriesOf,romBytes,hex256});
 })();

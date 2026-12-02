@@ -343,6 +343,29 @@ function appendScene(input,options={}){
       refresh:[...(selected?[()=>loadSceneData(index)]:[]),()=>rebuildAllUI(),()=>Forge166.ui?.refresh()]};
   });
 }
+function applyArtwork(scenes, index, options = {}) {
+  return runEdit('artwork', options, candidate => {
+    const original = candidate.scenes;
+    if (!Array.isArray(scenes) || scenes.length < original.length || scenes.length > original.length + 1 ||
+        original.some((scene, i) => scene.id !== scenes[i]?.id) || !scenes[index]) {
+      fail('The artwork draft no longer matches the project scenes.');
+    }
+    candidate.scenes = scenes;
+    candidate.activeScene = index;
+    const prepared = Store.prepareLoad(candidate);
+    const next = prepared.scenes.map((scene, i) =>
+      JSON.stringify(original[i]) === JSON.stringify(scenes[i]) ? S.scenes[i] : scene);
+    const scene = next[index];
+    const values = {scenes: next, activeScene: index, selSprite: scene.oam.length ? 0 : -1,
+      selEntity: -1, entPlaceTool: null, chrBank: 'bg', selTile: 0, editTile: 0};
+    for (const field of ['nt', 'attr', 'pal', 'sprPal', 'oam', 'chr', 'sprChr', 'tileProps']) {
+      values[field] = cp(scene[field]);
+    }
+    return {effective: index !== S.activeScene || next.some((scene, i) => scene !== S.scenes[i]),
+      values, intent: 'imageStudio', result: {sceneId: scene.id},
+      refresh: [() => loadSceneData(index), () => rebuildAllUI(), () => Forge166.ui?.refresh()]};
+  });
+}
 function appendAssets(input,options={}){
   return runEdit('assets',options,candidate=>{
     if(!input||!['animations,metasprites,scenes','animations,metasprites,scenes,worlds'].includes(Object.keys(input).sort().join(',')))fail('An asset append requires scenes, metasprites, animations and optional worlds.');
@@ -714,7 +737,7 @@ function startRecovery(){
   },1000);
   publishStatus();
 }
-const Store=Forge.services.ProjectStore={schema:12,maxSchema:Forge.release.schema,state,capture,prepareSnapshot:capture,serialize,authoringData,prepareLoad,commit,load,applyNativeGameEdit,applyNativeLayoutEdit,openNativeResourcePage,openInvestigatedResource,applyLibraryUse,applyNativeWorldEdit,openNativeWorldResource,applySettingsEdit,appendScene,appendAssets,applyAudioImport,initializeBlank,saveBrowser,saveCompletionToken,completePortableSave,openBrowser,openFile,checkRecovery,autoSave,restoreRecovery,dismissRecovery,recoveryState,flushRecovery:()=>flush('explicit'),closeTime};
+const Store=Forge.services.ProjectStore={schema:12,maxSchema:Forge.release.schema,state,capture,prepareSnapshot:capture,serialize,authoringData,prepareLoad,commit,load,applyNativeGameEdit,applyNativeLayoutEdit,openNativeResourcePage,openInvestigatedResource,applyLibraryUse,applyNativeWorldEdit,openNativeWorldResource,applySettingsEdit,appendScene,applyArtwork,appendAssets,applyAudioImport,initializeBlank,saveBrowser,saveCompletionToken,completePortableSave,openBrowser,openFile,checkRecovery,autoSave,restoreRecovery,dismissRecovery,recoveryState,flushRecovery:()=>flush('explicit'),closeTime};
 startRecovery();
 // These names are compatibility entry points only; active ownership is here.
 // Resolve the service method at call time for instrumentable routing contracts.

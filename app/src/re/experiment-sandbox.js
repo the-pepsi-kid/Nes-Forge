@@ -211,33 +211,52 @@ async function runExplore(runId,request,report){
     if(!services.RecoveryExplorer)fail('this build has no recovery explorer');
     for(const ck of checkpoints.values())ck.handle.release();checkpoints.clear();romSha=request.romSha;
     let last=0;
-    const result=await services.RecoveryExplorer.run({...(request.explore||{}),rom:bytes,
+    const explore=request.explore||{},budget={frames:20000,wallMs:180000,...explore.budget};
+    const trace=request.trace&&services.RecoveryTrace;
+    const traceReserve=trace&&!(window.InesHeader?.inspect(bytes)?.chrSize??bytes[5])
+      ?Math.min(trace.maxFrames??30000,Math.floor(budget.frames/3)):0;
+    const deadline=t0+budget.wallMs;
+    const timeLeft=()=>Math.max(0,deadline-performance.now());
+    const result=await services.RecoveryExplorer.run({...explore,rom:bytes,
+      budget:{...budget,frames:budget.frames-traceReserve,wallMs:Math.floor(timeLeft())},
       onProgress:p=>{if(performance.now()-last>250){last=performance.now();report({type:'progress',runId,...p});}},
       shouldStop:()=>cancelled.has(runId)?'stopped on request':null});
-    if(request.trace&&services.RecoveryTrace&&result.observations.length&&emu.hasChrRam)result.traces=await traceObservations(bytes,result,request.trace,runId);
+    result.explorationFrames=result.frames;result.traceFrames=0;
+    if(traceReserve&&result.observations.length&&emu.hasChrRam&&!cancelled.has(runId)&&timeLeft()){
+      const traced=await traceObservations(bytes,result,{...trace,maxFrames:Math.min(trace.maxFrames??30000,budget.frames-result.frames),deadline},runId);
+      result.traces=traced.observations;result.traceFrames=traced.frames;result.frames+=traced.frames;
+      if(traced.stopReason){
+        result.stopReason=traced.stopReason;
+        result.stopCode=cancelled.has(runId)?'control':timeLeft()?'trace-frame-limit':'wall-limit';
+      }
+    }
+    result.budget=budget;result.ms=Math.round(performance.now()-t0);
     return {type:'result',runId,outcome:'completed',explore:result,wallMs:Math.round(performance.now()-t0)};
   }catch(error){return {type:'result',runId,outcome:'crash',stopReason:String(error?.message||error),wallMs:Math.round(performance.now()-t0)};}
   finally{cancelled.delete(runId);}
 }
 // replays the input paths that reached graphics observations from power-on with the CHR tracer on, and classifies the
 // CHR RAM at each of those frames (deepest paths first, so one replay covers the observations along it)
-async function traceObservations(bytes,result,{maxReplays=4,maxFrames=30000}={},runId){
+async function traceObservations(bytes,result,{maxReplays=4,maxFrames=30000,deadline=Infinity}={},runId){
   const E=services.RecoveryExplorer,T=services.RecoveryTrace,out=[],wanted=result.observations.filter(o=>o.path&&o.why.some(w=>/graphics|layout/.test(w))&&o.record?.scene);
   const key=p=>JSON.stringify(p),covered=new Set(),paths=[];
   for(const o of [...wanted].sort((a,b)=>b.frame-a.frame)){if(covered.has(o.index))continue;const p=o.path;paths.push({path:p,frame:o.frame});
     for(const x of wanted)if(x.frame<=o.frame&&key(x.path)===key(p.slice(0,x.path.length)))covered.add(x.index);if(paths.length>=maxReplays)break;}
+  let frames=0;
+  const stop=()=>cancelled.has(runId)?'stopped on request':performance.now()>=deadline?'time budget exhausted during trace':
+    frames>=maxFrames?'trace frame budget exhausted':null;
   for(const {path} of paths){
-    if(cancelled.has(runId))break;
-    const at=new Map(wanted.filter(x=>key(x.path)===key(path.slice(0,x.path.length))).map(x=>[x.frame,x]));let tracer=null,total=0;
+    if(stop())break;
+    const at=new Map(wanted.filter(x=>key(x.path)===key(path.slice(0,x.path.length))).map(x=>[x.frame,x]));let tracer=null;
     if(!emuLoadRomData(bytes,'recovery trace',0))break;
     tracer=T.install();
-    try{await E.replay(bytes,path,{loaded:true,onFrame:()=>{tracer.endFrame();total++;const o=at.get(emu.frameCount);if(o&&!out.some(r=>r.observation===o.index)){const cap=tracer.capture(),an=T.analyze(cap,bytes);
+    try{await E.replay(bytes,path,{loaded:true,shouldStop:stop,onFrame:()=>{tracer.endFrame();frames++;const o=at.get(emu.frameCount);if(o&&!out.some(r=>r.observation===o.index)){const cap=tracer.capture(),an=T.analyze(cap,bytes);
       out.push({observation:o.index,frame:emu.frameCount,summary:an.summary,shown:an.shown,used:an.used,rows:an.rows.filter(r=>r.class!=='uniform').map(r=>({tile:r.tile,class:r.class,detail:r.detail,offsets:r.offsets||null,writable:!!r.writable,rewritten:!!r.rewritten,background:!!r.background,sprite:!!r.sprite,located:r.located||null,transform:r.transform||null})),
-        writers:cap.writers.slice(0,16),batches:cap.batchesTotal,bankWrites:cap.bankWritesTotal,counts:cap.counts,truncated:cap.truncated});}if(total>maxFrames)throw Error('trace frame budget');}});}
+        writers:cap.writers.slice(0,16),batches:cap.batchesTotal,bankWrites:cap.bankWritesTotal,counts:cap.counts,truncated:cap.truncated});}}});}
     catch(e){out.push({error:String(e.message||e),path:path.length});}
     finally{tracer?.uninstall();}
   }
-  return out;
+  return {observations:out,frames,stopReason:stop()};
 }
 function agent(){
   const nonce=window.name.slice(PREFIX.length);

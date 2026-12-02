@@ -256,15 +256,40 @@ def load_review_tasks(path: str | None, rom_sha256: str) -> list[dict]:
     return matches[:20]
 
 
+class RejectModelRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def local_model_url(api):
+    url = parse.urlsplit(api)
+    if (url.scheme != "http" or url.hostname not in ("localhost", "127.0.0.1", "::1")
+            or url.username is not None or url.password is not None or url.query or url.fragment):
+        raise ValueError("Only an explicit local HTTP model endpoint is allowed")
+    host = "[::1]" if url.hostname == "::1" else "127.0.0.1"
+    return f"http://{host}:{url.port or 80}{url.path.rstrip('/')}"
+
+
+def local_model_json(base, route, body=None, *, timeout=90, bounded=False):
+    opener = request.build_opener(request.ProxyHandler({}), RejectModelRedirect())
+    encoded = None if body is None else json.dumps(body, ensure_ascii=True).encode()
+    if bounded and encoded is not None and len(encoded) > 16384:
+        raise ValueError("Local model request exceeded its size limit")
+    req = request.Request(base + route, encoded, headers={"Content-Type": "application/json", "Accept": "application/json"})
+    with opener.open(req, timeout=timeout) as response:
+        payload = response.read(65537) if bounded else response.read()
+    if bounded and len(payload) > 65536:
+        raise ValueError("Local model response exceeded its size limit")
+    return json.loads(payload)
+
+
 def ask_qwen(public: dict, api: str, model: str | None, review_tasks: list[dict] | None = None) -> dict:
-    parsed = parse.urlparse(api)
-    if parsed.scheme != "http" or parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
-        return {"state": "disabled", "note": "Only local Atomic Chat APIs are allowed"}
-    base = api.rstrip("/")
     try:
-        req = request.Request(base + "/models", headers={"Accept": "application/json"})
-        with request.urlopen(req, timeout=3) as resp:
-            models = json.load(resp).get("data") or []
+        base = local_model_url(api)
+    except ValueError:
+        return {"state": "disabled", "note": "Only local Atomic Chat APIs are allowed"}
+    try:
+        models = local_model_json(base, "/models", timeout=3).get("data") or []
         chosen = model or (models[0].get("id") if models else None)
         if not chosen:
             return {"state": "unavailable", "note": "No active model listed by Atomic Chat"}
@@ -278,11 +303,7 @@ def ask_qwen(public: dict, api: str, model: str | None, review_tasks: list[dict]
                    '{"suggested_tasks":["action 1","action 2"]}.\n' + json.dumps(facts, separators=(",", ":")))
         body = {"model": chosen, "stream": False, "temperature": 0, "max_tokens": 350,
                 "messages": [{"role": "user", "content": message}]}
-        req = request.Request(base + "/chat/completions",
-                              data=json.dumps(body).encode(),
-                              headers={"Content-Type": "application/json"})
-        with request.urlopen(req, timeout=90) as resp:
-            result = json.load(resp)
+        result = local_model_json(base, "/chat/completions", body)
         raw = result["choices"][0]["message"]["content"]
         # Models sometimes fence JSON; keep unparsed text private but never execute it.
         text = str(raw).strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()

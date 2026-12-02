@@ -5,6 +5,7 @@
 const fs = require('node:fs'), path = require('node:path'), assert = require('node:assert/strict'), crypto = require('node:crypto');
 const {execFileSync} = require('node:child_process');
 const {loadForge} = require('./u/harness.cjs');
+const createWorkspace = require('../../app/src/core/workspace.js');
 const root = path.resolve(__dirname, '../..'), editor = path.resolve(process.argv[2] || path.join(root, 'NES_Forge.html')), output = process.argv[3];
 const report = {editorSha256: crypto.createHash('sha256').update(fs.readFileSync(editor)).digest('hex'), checks: []};
 const h = loadForge(editor);
@@ -29,6 +30,38 @@ check('Arguments are checked before anything runs', async () => {
   const missing = await R('project.load', {}); assert.equal(missing.ok, false); assert.match(missing.error.message, /Missing argument "json"/);
   const missingCmd = await R('no.such'); assert.equal(missingCmd.ok, false);
 });
+check('The workspace routes detached builds and cartridges without NES state', () => {
+  const core = createWorkspace();
+  const rom = Uint8Array.of(11, 22, 33);
+  let opened;
+  const adapter = {
+    id: 'test', title: 'Test hardware', extension: '.bin',
+    project: {
+      matches: value => value?.format === 'TestProject',
+      open: value => { opened = value; },
+      save: () => JSON.stringify(opened)
+    },
+    build: {
+      compile: ({project}) => ({rom, source: project}),
+      commit: () => assert.fail('A detached build must remain detached')
+    },
+    cartridge: {
+      matches: bytes => bytes[0] === 11,
+      inspect: bytes => ({length: bytes.length}),
+      load: bytes => bytes.length
+    }
+  };
+  core.register(adapter);
+  const project = {format: 'TestProject'};
+  core.openProject({project});
+  assert.equal(core.saveProject('test'), JSON.stringify(project));
+  assert.equal(core.build({project}).rom, rom);
+  assert.deepEqual(core.inspectCartridge({bytes: rom}), {length: 3});
+  assert.equal(core.loadCartridge({bytes: rom}), 3);
+  assert.throws(() => core.build({project, commit: true}), /detached build/);
+  assert.throws(() => core.build({target: 'snes'}), /unavailable/);
+  assert.throws(() => core.register(adapter), /duplicate/);
+});
 check('Project load, info and save go through ProjectStore', async () => {
   assert.ok((await R('project.load', {json: example})).ok);
   const info = (await R('project.info')).result;
@@ -51,6 +84,18 @@ check('Build check and build ROM agree; no native ownership on authored projects
   assert.equal(crypto.createHash('sha256').update(rom).digest('hex'), b.sha256);
   assert.equal(rom.subarray(0, 4).toString('latin1'), 'NES\x1a');
   assert.equal((await R('writer.list')).result.ownership, null);
+});
+check('A refused cartridge load reports failure and retains the running source', async () => {
+  assert.ok((await R('project.load', {json: example})).ok);
+  assert.ok((await R('emulator.loadBuilt')).ok);
+  const before = h.run('emu.lastBuiltRom');
+  const refused = await R('emulator.load', {bytes: [1, 2, 3]});
+  assert.equal(refused.ok, false);
+  assert.match(refused.error.message, /valid iNES/);
+  assert.equal(h.run('emu.lastBuiltRom'), before);
+  const keys = await R('input.set', {buttons: {right: true, invalid: true}});
+  assert.equal(keys.ok, false);
+  assert.ok(!(await R('input.set', {buttons: {}})).result.held.includes('right'));
 });
 check('Scripted edit is one committed change and is reported by build.changes', async () => {
   const p = JSON.parse((await R('project.save')).result.json);

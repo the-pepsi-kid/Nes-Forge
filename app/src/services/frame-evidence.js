@@ -180,41 +180,48 @@ async function libraryLinks(record){
 }
 // ---------- capture plans: many frames from one boot ----------
 const ALL={a:false,b:false,select:false,start:false,up:false,down:false,left:false,right:false};
-async function runFrames(count,inputs=[]){
+async function runFrames(count,inputs=[],checkTime=null){
   // inputs: [{from,to,buttons,ram}] relative to this run. Frames with the same buttons run as one batch; the full button
   // state is set before each batch. ram ({address: value}) is written before every frame of its span, one frame at a
   // time: a game that sets a variable once and reads it some frames later takes the value written in between
   // (Punch-Out!!'s opponent number, RAM $01, between New Game and the bout's loading).
   let f=0;
-  while(f<count){
-    const held={...ALL},ram={};for(const span of inputs)if(f>=span.from&&f<=span.to){Object.assign(held,span.buttons||{});Object.assign(ram,span.ram||{});}
-    let next=count;for(const span of inputs){if(span.from>f&&span.from<next)next=span.from;if(span.to+1>f&&span.to+1<next)next=span.to+1;}
-    const writes=Object.entries(ram);if(writes.length)next=f+1;
-    for(const [address,value] of writes)emu.ram[Number(address)&0x7FF]=Number(value)&255;
-    const r1=await C.run('input.set',{buttons:held});if(!r1.ok)fail(r1.error.message);
-    const r2=await C.run('emulator.frames',{count:next-f});if(!r2.ok)fail(r2.error.message);f=next;
-  }
-  await C.run('input.set',{buttons:{...ALL}});
+  try{
+    while(f<count){
+      checkTime?.();
+      const held={...ALL},ram={};for(const span of inputs)if(f>=span.from&&f<=span.to){Object.assign(held,span.buttons||{});Object.assign(ram,span.ram||{});}
+      let next=count;for(const span of inputs){if(span.from>f&&span.from<next)next=span.from;if(span.to+1>f&&span.to+1<next)next=span.to+1;}
+      const writes=Object.entries(ram);if(writes.length||checkTime)next=f+1;
+      for(const [address,value] of writes)emu.ram[Number(address)&0x7FF]=Number(value)&255;
+      const r1=await C.run('input.set',{buttons:held});if(!r1.ok)fail(r1.error.message);
+      checkTime?.();
+      const r2=await C.run('emulator.frames',{count:next-f});if(!r2.ok)fail(r2.error.message);f=next;
+    }
+  }finally{await C.run('input.set',{buttons:{...ALL}});}
 }
-async function runUntil(conditions=[],maxFrames=6000){
+async function runUntil(conditions=[],maxFrames=6000,checkTime=null){
   // sequential RAM conditions: each must hold (in order) before the next is checked; frames run directly, as the
   // emulator.frames command runs them (emulator tab active while they run), without a command call per frame
   let step=0,frames=0;const tab=S.tab;S.tab='emu';
-  try{while(step<conditions.length&&frames<maxFrames){emuRunFrame();frames++;
+  try{while(step<conditions.length&&frames<maxFrames){checkTime?.();emuRunFrame();frames++;
     const c=conditions[step],v=emu.ram[c.address&0x7FF];if(('equals' in c?v===c.equals:true)&&('min' in c?v>=c.min:true)&&('max' in c?v<=c.max:true))step++;}}
   finally{S.tab=tab;}
   return {reached:step===conditions.length,frames};
 }
 // boot: fixed frames with inputs, then optionally "press until": repeat a press every N frames until RAM/VRAM
 // conditions hold (e.g. a title screen that needs Start, without pausing the game once it runs)
-async function boot(bytes,name,plan){
+async function boot(bytes,name,plan,checkTime=null){
+  checkTime?.();
   const r=await C.run('emulator.load',{bytes,name:name||'capture.nes'});if(!r.ok)fail(r.error.message);
-  await runFrames(plan.frames||0,plan.inputs||[]);
-  if(plan.pressUntil){const {buttons,every=30,hold=4,conditions=[],maxFrames=3000,after=0}=plan.pressUntil;let frames=0,ok=false;
+  await runFrames(plan.frames||0,plan.inputs||[],checkTime);
+  if(plan.pressUntil){const {buttons,every=30,hold=4,conditions=[],maxFrames=3000,after=0}=plan.pressUntil;let frames=0;
     const holds=()=>conditions.every(c=>{const v=c.vram!==undefined?emu.vram[c.vram&0x7FF]:emu.ram[c.address&0x7FF];return ('equals' in c?v===c.equals:true)&&('min' in c?v>=c.min:true)&&('max' in c?v<=c.max:true);});
-    while(frames<maxFrames&&!(ok=holds())){await runFrames(every,[{from:every-hold,to:every-1,buttons}]);frames+=every;}
-    if(!ok)fail('the boot did not reach its conditions within '+maxFrames+' frames');
-    if(after)await runFrames(after,[]);}
+    while(frames<maxFrames&&!holds()){
+      const count=Math.min(every,maxFrames-frames);
+      await runFrames(count,[{from:every-hold,to:every-1,buttons}],checkTime);frames+=count;
+    }
+    if(!holds())fail('the boot did not reach its conditions within '+maxFrames+' frames');
+    if(after)await runFrames(after,[],checkTime);}
 }
 async function capturePlan({bytes,name,boot:bootPlan={frames:120,inputs:[]},targets=[],mode='checkpoint',trace=false,pixels=false}={}){
   if(!(bytes instanceof Uint8Array))fail('give the ROM bytes');if(!['checkpoint','cold'].includes(mode))fail('mode must be checkpoint or cold');
@@ -277,10 +284,11 @@ async function registerFrame(record){
   return {id,links:e.links.length,preview:!!preview};
 }
 // ---------- steps for an external runner (Agent Lab): boot, one target, checkpoints that leave the page ----------
-async function runTarget(target){
+async function runTarget(target,checkTime=null){
+  checkTime?.();
   for(const [address,value] of Object.entries(target.ram||{}))emu.ram[Number(address)&0x7FF]=Number(value)&255;
-  const until=target.until?.length?await runUntil(target.until,target.maxFrames||6000):{reached:true,frames:0};
-  await runFrames(target.frames||1,target.inputs||[]);
+  const until=target.until?.length?await runUntil(target.until,target.maxFrames||6000,checkTime):{reached:true,frames:0};
+  await runFrames(target.frames||1,target.inputs||[],checkTime);
   return until;
 }
 async function loadedRomSha256(){const file=emu.lastBuiltRom instanceof Uint8Array?emu.lastBuiltRom:null;return file?sha256(file):null;}

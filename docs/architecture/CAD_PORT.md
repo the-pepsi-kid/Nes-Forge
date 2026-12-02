@@ -150,6 +150,30 @@ otherwise a resource carries tile numbers and palettes without pictures.
 - **Intake report.** The row *Translated layouts (CadEditor)* states the definitions, screens, basis, and what is left
   to the native profile.
 - **Commands.** `cadport.recognize`, `cadport.register`, `cadport.pack`, `cadport.coverage` and `cadport.status`.
+- **Import failures.** A failed import-time registration is reported. This covers missing cartridge bytes and errors
+  while building or registering the pack. The report goes to `CadPortRecovery.status().last`, `failures`, a toast and
+  the console, with what to do next.
+
+### Page geometry (AL-REC-01 Slice 0)
+
+Every page of an editable copy keeps its place in the translation. The fields are in
+`scene.captureMeta.cadPort` and in the resource's `pages`; `CadPortRecovery.pageGeometry` computes them.
+
+| Field | Meaning |
+|---|---|
+| `geometry` | `x`, `y`, `width` and `height` of the page in its screen, in tiles, plus `screenCols` and `screenRows`. Tiles of the 32x30 scene outside `width` x `height` are padding, not recovered content. |
+| `unresolvedQuadrants` | 16x16-pixel quadrants, in page coordinates, whose palette the translation does not state. Their attribute value of 0 is a placeholder. |
+| `adjacent` | The pages to the left, right, above and below in the same screen, from geometry. These are not gameplay links: no doors, links or transitions are created. |
+| `behavior` | Records that scene type, scrolling and gravity are Forge defaults. They are not recovered from the game. |
+
+Pagination keeps its 28-row stride for screens taller than 30 rows, so attribute areas stay aligned. Partial final
+pages keep their real width and height.
+
+The scene editor's **Bounds** overlay (on by default) does two things:
+- It shades the padding outside a page.
+- It marks unresolved quadrants with a yellow X.
+
+The overlay draws over the canvas only. The scene's tiles, attributes and palettes are unchanged.
 
 ## Limitations
 

@@ -18,7 +18,7 @@
 
  Queue: DIR/jobs/<id>/job.json, one file per job, written atomically. States: queued, running, paused, completed,
  failed, interrupted, cancelled. A job left "running" by a worker that is gone becomes "interrupted" and resumes at its
- first unfinished target; finished targets are never redone. Pause and cancel take effect between targets.
+ first unfinished target; finished targets are never redone. Pause takes effect at a target boundary. Exploration polls for cancellation.
  Checkpoints: DIR/checkpoints/<key>/ where key = SHA-256 of ROM SHA-256, editor SHA-256 (the emulator build),
  mapper configuration and the boot plan. A boot checkpoint is used only after it restored to exactly the state it was
  saved from (evidence digest), and, when first created, after a cold boot reproduced that same state. Target
@@ -30,6 +30,8 @@
  Scripts use the admin token in DIR/token (mode 0600), which browsers cannot use.
 */
 const fs = require('node:fs'), path = require('node:path'), os = require('node:os'), crypto = require('node:crypto'), zlib = require('node:zlib'), http = require('node:http');
+const {performance} = require('node:perf_hooks');
+const SHA256 = /^[0-9a-f]{64}$/;
 const sha = b => crypto.createHash('sha256').update(b).digest('hex');
 const STATES = ['queued', 'running', 'paused', 'completed', 'failed', 'interrupted', 'cancelled'];
 const args = process.argv.slice(2), command = args[0];
@@ -56,6 +58,52 @@ function openRoot(dir) {
 const jobDir = (root, id) => path.join(root, 'jobs', id);
 const jobFile = (root, id) => path.join(jobDir(root, id), 'job.json');
 const loadJob = (root, id) => readJson(jobFile(root, id));
+const waitLock = new Int32Array(new SharedArrayBuffer(4));
+function withStore(root, fn) {
+  // The interpreter and CLI may update the queue from different processes. Hold this lock only for
+  // synchronous read/modify/write operations. Publish the owner atomically so a crash leaves its PID.
+  const lock = path.join(root, 'queue.lock'), owner = {pid: process.pid, token: crypto.randomUUID()};
+  const ticket = lock + '.' + owner.token, deadline = performance.now() + 3000;
+  fs.writeFileSync(ticket, JSON.stringify(owner), {mode: 0o600});
+  try {
+    for (;;) {
+      try { fs.linkSync(ticket, lock); break; }
+      catch (error) { if (error.code !== 'EEXIST') throw error; }
+      const current = readOptional(lock);
+      if (current && !pidAlive(current.pid)) {
+        // Only one process attempts to remove a particular abandoned owner's lock.
+        const reap = lock + '.reap.' + current.token;
+        let claim;
+        try { claim = fs.openSync(reap, 'wx', 0o600); }
+        catch (error) { if (error.code !== 'EEXIST') throw error; }
+        if (claim !== undefined) {
+          try {
+            if (readOptional(lock)?.token === current.token) {
+              fs.unlinkSync(lock);
+              fs.rmSync(lock + '.' + current.token, {force: true});
+            }
+          }
+          finally { fs.closeSync(claim); fs.unlinkSync(reap); }
+        }
+      }
+      if (performance.now() >= deadline) throw Error('the worker queue is busy; retry the request');
+      Atomics.wait(waitLock, 0, 0, 10);
+    }
+    try { return fn(); } finally { fs.unlinkSync(lock); }
+  } finally { fs.unlinkSync(ticket); }
+}
+function readOptional(file) {
+  try { return readJson(file); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+function publishProgress(root, job) {
+  return withStore(root, () => {
+    const control = loadJob(root, job.id).control;
+    if (control) job.control = control;
+    else delete job.control;
+    return saveJob(root, job);
+  });
+}
 function saveJob(root, job) { job.updated = now(); writeAtomic(jobFile(root, job.id), JSON.stringify(job, null, 1), 0o600); return job; }
 function listJobs(root) { return fs.readdirSync(path.join(root, 'jobs')).filter(id => fs.existsSync(jobFile(root, id))).map(id => loadJob(root, id)).sort((a, b) => a.created.localeCompare(b.created)); }
 function pidAlive(pid) { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } }
@@ -82,7 +130,9 @@ const PLAN_DIR = path.join(__dirname, 'plans');
 // was investigated before gets a new plan as soon as there is something new to start from.
 function archivePaths(root, romSha) { const d = path.join(root, 'archives'); return {dir: d, archive: path.join(d, romSha + '.archive.json'), known: path.join(d, romSha + '.known.json')}; }
 function continuePlan(root, romSha, {mode = 'continue', frames = 20000, wallMs = 300000} = {}) {
-  const a = archivePaths(root, romSha), from = fs.existsSync(a.archive) ? sha(fs.readFileSync(a.archive)) : null;
+  const a = archivePaths(root, romSha);
+  const from = latestArchive(root, romSha)?.receipt.checkpoint.outputArchiveSha256 ??
+    (fs.existsSync(a.archive) ? sha(fs.readFileSync(a.archive)) : null);
   return {format: 'NESForgeCapturePlan', version: 1, name: (mode === 'deep' ? 'Deep recovery' : 'Continue recovery') + (from ? ' (from archive ' + from.slice(0, 12) + ')' : ' (first run)'), profile: null, match: {any: true},
     method: 'Novelty-driven exploration (Forge RecoveryExplorer) from the states earlier runs left; records what is new: layout blocks, CHR tiles or banks, palettes, sprite patterns.',
     boot: {frames: 60, inputs: []}, targets: [{label: mode === 'deep' ? 'deep recovery' : 'continue recovery', explore: {budget: {frames, wallMs, observations: mode === 'deep' ? 400 : 150}, mode, from}}]};
@@ -93,12 +143,108 @@ function choosePlan(spec, romSha) {
   if (spec === 'profile') throw Error('no profile plan matches this ROM; use the generic plan');
   return {plan: readJson(path.join(PLAN_DIR, 'generic.json')), source: 'generic.json'};
 }
-function validatePlan(plan) {
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+function fields(value, allowed, label) {
+  if (!object(value)) throw Error(label + ' must be an object');
+  for (const key of Object.keys(value)) if (!allowed.includes(key)) throw Error(label + ' has unsupported field: ' + key);
+}
+function bounded(value, min, max, label) {
+  if (!Number.isInteger(value) || value < min || value > max) throw Error(label + ' is outside its limits (' + min + '–' + max + ' integers)');
+}
+function optionalInt(value, min, max, label) {
+  if (value !== undefined) bounded(value, min, max, label);
+}
+function buttons(value) {
+  fields(value, ['a','b','select','start','up','down','left','right'], 'buttons');
+  if (Object.values(value).some(v => typeof v !== 'boolean')) throw Error('button values must be boolean');
+}
+function ram(value) {
+  if (!object(value)) throw Error('RAM writes must be an address-to-byte object');
+  for (const [address, byte] of Object.entries(value)) {
+    if (!/^\d+$/.test(address)) throw Error('RAM address must be decimal');
+    bounded(Number(address), 0, 2047, 'RAM address');
+    bounded(byte, 0, 255, 'RAM byte');
+  }
+}
+function list(value, label, check) {
+  if (!Array.isArray(value) || value.length > 512) throw Error(label + ' must be an array of up to 512 items');
+  value.forEach(check);
+}
+function inputs(value) {
+  list(value, 'inputs', span => {
+    fields(span, ['from','to','buttons','ram'], 'input span');
+    bounded(span.from, 0, 36000, 'input start');
+    bounded(span.to, span.from, 36000, 'input end');
+    if (span.buttons !== undefined) buttons(span.buttons);
+    if (span.ram !== undefined) ram(span.ram);
+  });
+}
+function conditions(value, allowVram) {
+  list(value, 'conditions', condition => {
+    fields(condition, allowVram ? ['address','vram','equals','min','max'] : ['address','equals','min','max'], 'condition');
+    if ((condition.address === undefined) === (condition.vram === undefined)) throw Error('a condition needs one address or VRAM offset');
+    bounded(condition.address ?? condition.vram, 0, 2047, 'condition address');
+    if (!['equals','min','max'].some(key => condition[key] !== undefined)) throw Error('a condition needs a comparison');
+    for (const key of ['equals','min','max']) optionalInt(condition[key], 0, 255, 'condition ' + key);
+  });
+}
+const EXPLORE_LIMITS = {frames: 200000, wallMs: 3600000, observations: 1000, cells: 1200, stateBytes: 48 * 1024 * 1024, stall: 1000};
+function validatePlan(plan, romSha) {
   if (!plan || plan.format !== 'NESForgeCapturePlan' || plan.version !== 1) throw Error('not a capture plan (NESForgeCapturePlan v1)');
+  fields(plan, ['format','version','name','profile','match','method','boot','targets'], 'plan');
+  for (const key of ['name','method']) if (plan[key] !== undefined && typeof plan[key] !== 'string') throw Error('plan ' + key + ' must be text');
+  if (plan.profile != null && typeof plan.profile !== 'string') throw Error('plan profile must be text or null');
+  if (plan.match !== undefined) {
+    fields(plan.match, ['any','sha256'], 'plan match');
+    if (plan.match.any !== undefined && typeof plan.match.any !== 'boolean') throw Error('plan match.any must be boolean');
+    if (plan.match.sha256 !== undefined) {
+      list(plan.match.sha256, 'plan cartridge hashes', value => {
+        if (typeof value !== 'string' || !SHA256.test(value)) throw Error('plan cartridge match requires a SHA-256');
+      });
+      if (romSha && !plan.match.sha256.includes(romSha)) throw Error('plan does not match the cartridge SHA-256');
+    }
+  }
   if (!Array.isArray(plan.targets) || !plan.targets.length || plan.targets.length > 512) throw Error('a plan needs 1-512 targets');
-  for (const t of plan.targets) {
-    if (t.explore) { const b = t.explore.budget || {}; if ((b.frames || 0) > 200000 || (b.wallMs || 0) > 3600000 || (b.observations || 0) > 1000) throw Error('explore target "' + t.label + '" exceeds the exploration limits'); continue; }
-    if ((t.frames || 1) > 36000 || (t.maxFrames || 0) > 72000) throw Error('target "' + t.label + '" exceeds the frame limits'); }
+  if (plan.boot !== undefined) {
+    fields(plan.boot, ['frames','inputs','pressUntil'], 'boot');
+    optionalInt(plan.boot.frames, 0, 36000, 'boot frame count');
+    if (plan.boot.inputs !== undefined) inputs(plan.boot.inputs);
+    if (plan.boot.pressUntil !== undefined) {
+      const press = plan.boot.pressUntil;
+      fields(press, ['buttons','every','hold','conditions','maxFrames','after'], 'boot pressUntil');
+      buttons(press.buttons);
+      optionalInt(press.every, 1, 36000, 'press interval');
+      optionalInt(press.hold, 0, press.every ?? 30, 'press duration');
+      optionalInt(press.maxFrames, 1, 72000, 'press frame budget');
+      optionalInt(press.after, 0, 36000, 'post-boot frame count');
+      if (press.conditions !== undefined) conditions(press.conditions, true);
+    }
+  }
+  for (const target of plan.targets) {
+    if (target?.explore !== undefined) {
+      fields(target, ['label','explore'], 'explore target');
+      const explore = target.explore;
+      fields(explore, ['budget','seed','mode','from','requireCheckpointSha256'], 'exploration');
+      if (explore.mode !== undefined && !['continue','deep'].includes(explore.mode)) throw Error('unknown exploration mode');
+      if (explore.from != null && (typeof explore.from !== 'string' || !SHA256.test(explore.from))) throw Error('starting archive digest must be a SHA-256 or null');
+      if (explore.requireCheckpointSha256 !== undefined &&
+          (typeof explore.requireCheckpointSha256 !== 'string' || !SHA256.test(explore.requireCheckpointSha256) || !explore.from))
+        throw Error('a strict continuation needs both archive and checkpoint SHA-256');
+      optionalInt(explore.seed, 1, 0xffffffff, 'exploration seed');
+      if (explore.budget !== undefined) {
+        fields(explore.budget, Object.keys(EXPLORE_LIMITS), 'exploration budget');
+        for (const [key, value] of Object.entries(explore.budget)) bounded(value, 1, EXPLORE_LIMITS[key], 'exploration ' + key);
+      }
+    } else {
+      fields(target, ['label','frames','inputs','ram','until','maxFrames'], 'capture target');
+      optionalInt(target.frames, 1, 36000, 'capture frame limits');
+      optionalInt(target.maxFrames, 1, 72000, 'wait frame limits');
+      if (target.inputs !== undefined) inputs(target.inputs);
+      if (target.ram !== undefined) ram(target.ram);
+      if (target.until !== undefined) conditions(target.until, false);
+    }
+    if (target.label !== undefined && typeof target.label !== 'string') throw Error('target label must be text');
+  }
 }
 
 // ---------- jobs ----------
@@ -108,9 +254,18 @@ const investigationKey = (romSha, planSha, editorSha, verify) => sha(JSON.string
 function enqueue(root, {romBytes, romName, planSpec, plan: planObject, verify = 'restore', maxJobMs = 30 * 60 * 1000, editorSha = null, requestedBy = null, reason = null, allowDuplicate = false}) {
   const romSha = sha(romBytes), rom = inspectRom(romBytes);
   if (!rom.header) throw Error('not an iNES ROM');
-  const chosen = planObject ? {plan: planObject, source: 'supplied'} : (planSpec === 'continue' || planSpec === 'deep') ? {plan: continuePlan(root, romSha, {mode: planSpec}), source: 'generated (' + planSpec + ')'} : choosePlan(planSpec, romSha); validatePlan(chosen.plan);
+  return withStore(root, () => enqueueJob(root, {romSha, rom, romBytes, romName, planSpec, planObject, verify, maxJobMs, editorSha, requestedBy, reason, allowDuplicate}));
+}
+function enqueueJob(root, {romSha, rom, romBytes, romName, planSpec, planObject, verify, maxJobMs, editorSha, requestedBy, reason, allowDuplicate}) {
+  bounded(maxJobMs, 1, 3600000, 'job time budget');
+  const chosen = planObject !== undefined ? {plan: planObject, source: 'supplied'} : (planSpec === 'continue' || planSpec === 'deep') ? {plan: continuePlan(root, romSha, {mode: planSpec}), source: 'generated (' + planSpec + ')'} : choosePlan(planSpec, romSha); validatePlan(chosen.plan, romSha);
   const key = investigationKey(romSha, sha(JSON.stringify(chosen.plan)), editorSha, verify);
   if (!allowDuplicate) { const same = listJobs(root).find(j => j.investigationKey === key && !['failed', 'cancelled'].includes(j.state)); if (same) return {job: same, duplicate: true}; }
+  const initial = chosen.plan.targets[0].explore;
+  if (initial?.requireCheckpointSha256) {
+    const {identity} = readRecoveryCheckpoint(root, {rom: {sha256: romSha}}, editorSha, initial.from);
+    requireRecoveryCheckpoint(initial, identity);
+  }
   writeAtomic(path.join(root, 'roms', romSha + '.nes'), romBytes, 0o600);
   const id = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14) + '-' + romSha.slice(0, 8) + '-' + crypto.randomBytes(3).toString('hex');
   const job = {format: 'NESForgeAgentJob', version: 1, id, state: 'queued', created: now(), updated: now(),
@@ -121,10 +276,13 @@ function enqueue(root, {romBytes, romName, planSpec, plan: planObject, verify = 
   fs.mkdirSync(jobDir(root, id), {recursive: true, mode: 0o700}); saveJob(root, job); return {job, duplicate: false};
 }
 function control(root, id, action) {
+  return withStore(root, () => updateControl(root, id, action));
+}
+function updateControl(root, id, action) {
   const job = loadJob(root, id);
-  if (action === 'pause') { if (['queued', 'interrupted'].includes(job.state)) job.state = 'paused'; else if (job.state === 'running') job.control = 'pause'; else throw Error('a ' + job.state + ' job cannot be paused'); }
+  if (action === 'pause') { if (['queued', 'interrupted'].includes(job.state)) job.state = 'paused'; else if (job.state === 'running' && job.control !== 'cancel') job.control = 'pause'; else throw Error('a ' + job.state + ' job cannot be paused'); }
   else if (action === 'resume') { if (!['paused', 'failed', 'interrupted'].includes(job.state)) throw Error('a ' + job.state + ' job cannot be resumed'); job.state = 'queued'; delete job.control; }
-  else if (action === 'cancel') { if (job.state === 'running') job.control = 'cancel'; else if (!['completed', 'cancelled'].includes(job.state)) job.state = 'cancelled'; }
+  else if (action === 'cancel') { if (job.state === 'running') job.control = 'cancel'; else if (!['completed', 'cancelled'].includes(job.state)) { job.state = 'cancelled'; delete job.control; } }
   else throw Error('unknown action ' + action);
   return saveJob(root, job);
 }
@@ -137,7 +295,7 @@ function summary(job) {
       ...(job.results.length ? ['sprite → pose/actor relationships: not established by the worker (Forge links a frame\'s drawn sprites to the decoded poses in its library, in Resources › Library)'] : [])],
     failures: job.failures.filter(f => f.stage !== 'worker' || !/stopped while this job was running/.test(f.error)), interruptions: job.interruptions || job.failures.filter(f => f.stage === 'worker' && /stopped while this job was running/.test(f.error)).map(f => ({at: f.at, detail: f.error})),
     recovered: (job.interruptions || []).length > 0 && ['running', 'completed', 'queued'].includes(job.state), requestedBy: job.requestedBy || null, reason: job.reason || null,
-    checkpoint: job.checkpoint, created: job.created, updated: job.updated, completed: job.completed || null, runs: job.runs};
+    checkpoint: job.checkpoint, exploration: job.exploration || [], created: job.created, updated: job.updated, completed: job.completed || null, runs: job.runs};
 }
 
 // ---------- the isolated emulator session ----------
@@ -149,22 +307,39 @@ async function openSession(forgePath) {
   const errors = []; page.on('pageerror', e => errors.push(e.message));
   await page.goto('file://' + path.resolve(forgePath)); await page.waitForFunction('window.Forge?.services?.FrameEvidence?.runTarget');
   const call = (fn, a) => page.evaluate(fn, a);
-  return {browser, page, errors, call};
+  const session = {browser, page, errors, call, stopReason: null};
+  await page.exposeFunction('__forgeAgentLabStopReason', () => session.stopReason?.() || null);
+  return session;
 }
 const PAGE = {
   load: async ([b64, name]) => { const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0)); const r = await Forge.commands.run('emulator.load', {bytes, name}); if (!r.ok) throw Error(r.error.message); return {loaded: !!emu.loaded, mapper: emu.mapper}; },
-  boot: async ([b64, name, plan]) => { const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0)); await Forge.services.FrameEvidence.boot(bytes, name, plan); return {frame: emu.frameCount}; },
+  boot: async ([b64, name, plan, remaining]) => {
+    const deadline = performance.now() + remaining;
+    const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+    await Forge.services.FrameEvidence.boot(bytes, name, plan, () => {
+      if (performance.now() >= deadline) throw Error('job time budget exhausted');
+    });
+    return {frame: emu.frameCount};
+  },
   digest: async () => (await Forge.services.FrameEvidence.capture({label: 'state', links: false})).digests.all,
   save: async name => { const T = Forge.services.EmulatorTimeline, ck = T.saveOwnedCheckpoint(name); const data = T.exportCheckpoint(ck.id); window.__agentCk = window.__agentCk || {}; window.__agentCk[name] = ck; return data; },
   import: async ([data, romSha256, name]) => { window.__agentCk = window.__agentCk || {}; window.__agentCk[name]?.release?.(); window.__agentCk[name] = await Forge.services.FrameEvidence.importCheckpoint(data, {romSha256, name}); return true; },
   restore: async name => { window.__agentCk[name].restore(); return emu.frameCount; },
   release: async name => { window.__agentCk?.[name]?.release?.(); delete window.__agentCk?.[name]; return true; },
-  target: async target => Forge.services.FrameEvidence.runTarget(target),
+  target: async ([target, remaining]) => {
+    const deadline = performance.now() + remaining;
+    return Forge.services.FrameEvidence.runTarget(target, () => {
+      if (performance.now() >= deadline) throw Error('job time budget exhausted');
+    });
+  },
   capture: async label => Forge.services.FrameEvidence.capture({label, links: false, pixels: true, scene: true}),
-  explore: async ([b64, explore, archiveText, knownText]) => { window.__forgeAgentLabPage = true; const E = Forge.services.RecoveryExplorer, bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+  explore: async ([b64, explore, archiveText, knownText, expectedSha256]) => { window.__forgeAgentLabPage = true; const E = Forge.services.RecoveryExplorer, bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+    const deadline = performance.now() + explore.budget.wallMs;
+    const source = await crypto.subtle.digest('SHA-256', bytes);
+    if (Array.from(new Uint8Array(source), b => b.toString(16).padStart(2, '0')).join('') !== expectedSha256) throw Error('exploration cartridge SHA-256 mismatch');
     const archive = archiveText ? E.decodeArchive(archiveText) : null, known = knownText ? JSON.parse(knownText) : null;
-    const r = await E.run({rom: bytes, budget: explore.budget, seed: explore.seed || 1, known, archive: archive ? {cells: archive.cells, steps: archive.steps} : null, capture: true, pixels: true});
-    return {stopReason: r.stopReason, frames: r.frames, ms: r.ms, steps: r.steps, cells: r.cells, gained: r.gained, observations: r.observations.map(o => ({frame: o.frame, why: o.why, macro: o.macro, record: o.record})),
+    const r = await E.run({rom: bytes, budget: {...explore.budget, wallMs: Math.max(0, Math.floor(deadline - performance.now()))}, seed: explore.seed || 1, known, archive: archive ? {cells: archive.cells, steps: archive.steps} : null, capture: true, pixels: true, pollStop: window.__forgeAgentLabStopReason});
+    return {stopReason: r.stopReason, stopCode: r.stopCode, frames: r.frames, ms: r.ms, steps: r.steps, cells: r.cells, budget: r.budget, gained: r.gained, observations: r.observations.map(o => ({frame: o.frame, why: o.why, macro: o.macro, record: o.record})),
       archive: E.encodeArchive(r.archive), known: JSON.stringify(r.known)}; },
   recognize: async sha => { const m = Forge.services.RecoveryCoverage?.match?.(sha); return m ? {title: m.title || null, name: m.name || null} : null; }
 };
@@ -177,49 +352,148 @@ function png(rgba) {
   return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', ih), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
 }
 
-// ---------- running one job ----------
-// an explore target: one novelty-driven run; every new observation is one frame record, and the archive it leaves is
-// the next continuation's starting point (written only after the records)
-async function exploreTarget(root, job, i, session, b64, editorSha, key) {
-  const target = job.plan.targets[i], a = archivePaths(root, job.rom.sha256), t0 = Date.now(); fs.mkdirSync(a.dir, {recursive: true, mode: 0o700});
-  job.progress.current = target.label; saveJob(root, job);
-  const archiveText = fs.existsSync(a.archive) ? fs.readFileSync(a.archive, 'utf8') : null, knownText = fs.existsSync(a.known) ? fs.readFileSync(a.known, 'utf8') : null;
-  if (target.explore.from && archiveText && sha(Buffer.from(archiveText)) !== target.explore.from) job.failures.push({at: now(), stage: target.label, error: 'the archive changed since the plan was made; continuing from the newer one'});
-  const r = await session.call(PAGE.explore, [b64, target.explore, archiveText, knownText]);
+// ---------- recovery checkpoints and receipts ----------
+function checkpointFile(root, romSha, jobId, target, generation) {
+  return path.join(archivePaths(root, romSha).dir, romSha + '.' + jobId + '.' + target + '.' + generation + '.json');
+}
+function latestArchive(root, romSha, jobId) {
+  let latest = null;
+  for (const job of listJobs(root)) {
+    if (job.rom.sha256 !== romSha || (jobId && job.id !== jobId)) continue;
+    for (const receipt of job.exploration || []) {
+      if (receipt.checkpoint?.generation > (latest?.receipt.checkpoint.generation || 0)) latest = {jobId: job.id, receipt};
+    }
+  }
+  return latest;
+}
+function readRecoveryCheckpoint(root, job, editorSha, requested) {
+  const latest = latestArchive(root, job.rom.sha256), own = latestArchive(root, job.rom.sha256, job.id);
+  const prior = own || latest, generation = (latest?.receipt.checkpoint.generation || 0) + 1;
+  const identity = {requestedArchiveSha256: requested, inputArchiveSha256: null, knownSha256: null,
+    disposition: 'cold-start', reason: null, generation};
+  if (!prior) {
+    const paths = archivePaths(root, job.rom.sha256);
+    if (fs.existsSync(paths.archive) || fs.existsSync(paths.known)) {
+      identity.disposition = 'recomputed';
+      identity.reason = 'legacy archive has no ROM/build-bound integrity receipt';
+    }
+    return {identity, archive: null, known: null, previous: own};
+  }
+  try {
+    const file = checkpointFile(root, job.rom.sha256, prior.jobId, prior.receipt.target, prior.receipt.checkpoint.generation);
+    const content = fs.readFileSync(file, 'utf8'), recorded = prior.receipt.checkpoint;
+    if (sha(content) !== recorded.sha256) throw Error('checkpoint file digest mismatch');
+    const data = JSON.parse(content);
+    if (data.format !== 'NESForgeRecoveryCheckpoint' || data.version !== 1 ||
+        data.romSha256 !== job.rom.sha256 || data.editorSha256 !== editorSha) throw Error('checkpoint cartridge or editor build mismatch');
+    if (typeof data.archive !== 'string' || typeof data.known !== 'string' ||
+        sha(data.archive) !== recorded.outputArchiveSha256 || sha(data.known) !== recorded.outputKnownSha256) throw Error('archive or known-signature digest mismatch');
+    identity.inputArchiveSha256 = recorded.outputArchiveSha256;
+    identity.inputCheckpointSha256 = recorded.sha256;
+    identity.knownSha256 = recorded.outputKnownSha256;
+    identity.disposition = 'restored';
+    return {identity, archive: data.archive, known: data.known, previous: own};
+  } catch (error) {
+    identity.disposition = 'recomputed';
+    identity.reason = error.code === 'ENOENT' ? 'committed checkpoint file missing' : error.message;
+    return {identity, archive: null, known: null, previous: own};
+  }
+}
+function requireRecoveryCheckpoint(explore, identity) {
+  if (explore.requireCheckpointSha256 && (identity.inputArchiveSha256 !== explore.from ||
+      identity.inputCheckpointSha256 !== explore.requireCheckpointSha256))
+    throw Error('authorized recovery checkpoint changed or is unavailable');
+}
+function executionStop(root, job, stop, deadline) {
+  if (loadJob(root, job.id).control === 'cancel') return 'cancelled by the user';
+  if (stop()) return 'worker interrupted';
+  if (performance.now() >= deadline) return 'job time budget exhausted';
+  return null;
+}
+async function exploreTarget(root, job, i, session, b64, editorSha, stop, deadline) {
+  const target = job.plan.targets[i], t0 = performance.now();
+  const {identity, archive, known, previous} = readRecoveryCheckpoint(root, job, editorSha, target.explore.from ?? null);
+  const stale = Object.hasOwn(target.explore, 'from') && identity.requestedArchiveSha256 !== identity.inputArchiveSha256;
+  identity.stale = stale;
+  requireRecoveryCheckpoint(target.explore, identity);
+  const targetWallMs = target.explore.budget?.wallMs ?? 180000;
+  const remainingJobMs = Math.max(0, Math.floor(deadline - performance.now()));
+  const wallMs = Math.min(targetWallMs, remainingJobMs);
+  const explore = {...target.explore, budget: {...target.explore.budget, wallMs}};
+  session.stopReason = () => executionStop(root, job, stop, deadline);
+  let r;
+  try { r = await session.call(PAGE.explore, [b64, explore, archive, known, job.rom.sha256]); }
+  finally { session.stopReason = null; }
+  const recordOutcome = r.stopReason === 'cancelled by the user' ? 'cancelled' :
+    r.stopReason === 'worker interrupted' || (r.stopCode === 'wall-limit' && remainingJobMs <= targetWallMs) ? 'interrupted' : 'completed';
+  const targetSha256 = sha(JSON.stringify(target));
   const dir = jobDir(root, job.id); let k = 0;
   for (const o of r.observations) {
     const record = o.record; if (!record || record.error || !record.rendered?.rgba) continue;
-    const name = String(i).padStart(3, '0') + '-' + String(k++).padStart(4, '0'), rgba = Buffer.from(record.rendered.rgba, 'base64');
+    const name = String(i).padStart(3, '0') + '-r' + identity.generation + '-' + String(k++).padStart(4, '0'), rgba = Buffer.from(record.rendered.rgba, 'base64');
+    if (record.rom.sha256 !== job.rom.sha256) throw Error('evidence cartridge SHA-256 mismatch');
     if (sha(rgba) !== record.rendered.framebufferSha256) throw Error('screenshot pixels differ from the record');
     const {rgba: _drop, ...rendered} = record.rendered;
-    const stored = {...record, rendered, provenance: {job: job.id, plan: {name: job.plan.name, sha256: job.planSha256, target: i}, emulatorBuild: editorSha, execution: {source: 'exploration', why: o.why, macro: o.macro, checkpointKey: key, worker: 'agent-lab capture_worker v0.5'}}};
+    const stored = {...record, rendered, provenance: {job: job.id, plan: {name: job.plan.name, sha256: job.planSha256, target: i, targetSha256}, emulatorBuild: editorSha, execution: {source: 'exploration', why: o.why, macro: o.macro, inputArchiveSha256: identity.inputArchiveSha256, worker: 'agent-lab capture_worker AL-REC-02'}}};
     writeAtomic(path.join(dir, 'frames', name + '.png'), png(rgba)); writeAtomic(path.join(dir, 'frames', name + '.json'), JSON.stringify(stored));
     job.results.push({index: i, sub: k - 1, label: target.label + ' · ' + o.why.join(', ').slice(0, 80), file: 'frames/' + name + '.json', png: 'frames/' + name + '.png', digest: record.digests.all, frame: record.frame, ms: 0, source: 'exploration', reached: true,
       synchronization: record.synchronization?.state || 'unknown', synchronizationReason: record.synchronization?.reason || null, scene: !!record.scene, split: false});
   }
-  writeAtomic(a.archive, r.archive, 0o600); writeAtomic(a.known, r.known, 0o600);
-  job.exploration = (job.exploration || []).concat([{target: i, stopReason: r.stopReason, frames: r.frames, ms: Date.now() - t0, steps: r.steps, cells: r.cells, gained: r.gained, recorded: k, archive: sha(Buffer.from(r.archive)).slice(0, 16)}]);
-  job.progress.done = job.results.filter(x => x.sub === undefined).length + (job.exploration || []).length;
+  // A wall limit or cancellation before frame one cannot discard the input checkpoint.
+  identity.carriedForward = Boolean(archive && r.frames === 0);
+  const outputArchive = identity.carriedForward ? archive : r.archive;
+  const outputKnown = identity.carriedForward ? known : r.known;
+  const checkpoint = JSON.stringify({format: 'NESForgeRecoveryCheckpoint', version: 1,
+    romSha256: job.rom.sha256, editorSha256: editorSha, archive: outputArchive, known: outputKnown});
+  const file = checkpointFile(root, job.rom.sha256, job.id, i, identity.generation);
+  // Evidence and checkpoint are staged first. Readers only use a checkpoint referenced by the
+  // atomic job snapshot. A crash before that publication leaves an unreferenced file.
+  writeAtomic(file, checkpoint, 0o600);
+  Object.assign(identity, {sha256: sha(checkpoint), outputArchiveSha256: sha(outputArchive), outputKnownSha256: sha(outputKnown)});
+  const receipt = {format: 'NESForgeRecoveryContinuationReceipt', version: 1, jobId: job.id,
+    target: i, label: target.label || null, romSha256: job.rom.sha256, editorSha256: editorSha, planSha256: job.planSha256,
+    targetSha256, outcome: recordOutcome, stopReason: r.stopReason, stopCode: r.stopCode, frames: r.frames,
+    budget: {...r.budget, wallMs}, executionMs: r.ms, ms: Math.round(performance.now() - t0), steps: r.steps, cells: r.cells, gained: r.gained,
+    observed: r.observations.length, recorded: k, archive: identity.outputArchiveSha256.slice(0, 16), checkpoint: identity};
+  job.exploration = [...(job.exploration || []), receipt];
+  job.progress.done = job.results.filter(x => x.sub === undefined).length + job.exploration.filter(x => !x.outcome || x.outcome === 'completed').length;
+  publishProgress(root, job);
+  if (previous) fs.rmSync(checkpointFile(root, job.rom.sha256, job.id, previous.receipt.target, previous.receipt.checkpoint.generation), {force: true});
 }
-async function runJob(root, job, session, editorSha, stop) {
-  const started = Date.now(), dir = jobDir(root, job.id), romBytes = fs.readFileSync(path.join(root, 'roms', job.rom.sha256 + '.nes')), b64 = romBytes.toString('base64');
-  const run = {started: now(), worker: process.pid, editorSha256: editorSha, boots: 0, restoredFromDisk: false, targetsFromCheckpoint: 0, targetsComputed: 0};
-  job.runs.push(run); job.state = 'running'; delete job.control; job.editorSha256 = editorSha; saveJob(root, job);
-  const {call} = session;
-  const loaded = await call(PAGE.load, [b64, job.rom.name]).catch(e => ({error: e.message}));
-  if (loaded.error || !loaded.loaded) { job.state = 'failed'; job.failures.push({at: now(), stage: 'load', error: 'the emulator could not load this ROM' + (loaded.error ? ': ' + loaded.error : '') + ' (mapper ' + job.rom.header.mapperFromHeader + ' from the header)'}); return saveJob(root, job); }
-  job.rom.mapperEmulated = loaded.mapper;
-  // a dump Forge recognizes by its SHA-256 is named (identity only: the header is still reported as it is)
-  if (!job.compatibility.some(c => c.kind === 'identity')) {
-    const known = await call(PAGE.recognize, job.rom.sha256).catch(() => null);
-    if (known) { const label = known.name || known.title; job.compatibility.push({kind: 'identity', state: 'recognized dump', resolved: true, detail: 'this exact file (SHA-256) is a dump Forge recognizes: ' + label});
-      for (const c of job.compatibility) if (c.kind === 'header') c.detail += ' The file is a recognized dump (' + label + ').'; }
+function settleJob(root, job, run, stop, clock, deadline, finish = null) {
+  return withStore(root, () => {
+    const control = loadJob(root, job.id).control;
+    const timedOut = performance.now() >= deadline;
+    const next = control === 'cancel' ? 'cancelled' : control === 'pause' ? 'paused' :
+      stop() ? 'interrupted' : finish || (timedOut ? 'paused' : null);
+    if (!next) return null;
+    if (timedOut && !control && !finish) job.failures.push({at: now(), stage: 'limit', error: 'paused at the job time limit; resume to continue'});
+    job.state = next;
+    job.progress.current = null;
+    delete job.control;
+    run.ended = now();
+    run.ms = Math.round(performance.now() - clock);
+    if (next === 'completed') job.completed = now();
+    return saveJob(root, job);
+  });
+}
+function checkedCheckpoint(file, valid, job, stage) {
+  try {
+    const data = readOptional(file);
+    if (data && (!valid(data) || data.format !== 'NESForgeAgentCheckpoint' || data.version !== 1)) throw Error('checkpoint identity mismatch');
+    return data;
+  } catch (error) {
+    job.failures.push({at: now(), stage, error: 'not used: ' + error.message});
+    fs.rmSync(file, {force: true});
+    return null;
   }
-  if (!job.compatibility.some(c => c.kind === 'mapper')) job.compatibility.push({kind: 'mapper', state: loaded.mapper === job.rom.header.mapperFromHeader ? 'emulated' : 'emulated as ' + loaded.mapper, detail: 'the emulator runs mapper ' + loaded.mapper});
+}
+async function prepareBoot(root, job, run, session, b64, editorSha, mapper, step) {
+  const {call} = session;
   // ---- boot checkpoint: from disk when it restores exactly; otherwise boot, save, and verify ----
-  const key = sha(JSON.stringify({rom: job.rom.sha256, editor: editorSha, mapper: loaded.mapper, header: job.rom.header.headerSha256, boot: job.plan.boot})), ckDir = path.join(root, 'checkpoints', key), bootFile = path.join(ckDir, 'boot.json');
+  const key = sha(JSON.stringify({rom: job.rom.sha256, editor: editorSha, mapper, header: job.rom.header.headerSha256, boot: job.plan.boot})), ckDir = path.join(root, 'checkpoints', key), bootFile = path.join(ckDir, 'boot.json');
   job.checkpoint = {key, keyedBy: 'ROM SHA-256, editor SHA-256 (emulator build), mapper, header, boot plan'};
-  let boot = fs.existsSync(bootFile) ? readJson(bootFile) : null;
+  let boot = checkedCheckpoint(bootFile, data => data.key === key && data.rom === job.rom.sha256 && data.editor === editorSha && data.mapper === mapper, job, 'boot checkpoint');
   if (boot) {
     try { await call(PAGE.import, [boot.checkpoint, job.rom.sha256, 'boot']); await call(PAGE.restore, 'boot'); const d = await call(PAGE.digest);
       if (d !== boot.digest) throw Error('restored state differs from the state it was saved from');
@@ -227,98 +501,157 @@ async function runJob(root, job, session, editorSha, stop) {
     } catch (e) { job.failures.push({at: now(), stage: 'boot checkpoint', error: 'not used: ' + e.message}); boot = null; fs.rmSync(bootFile, {force: true}); }
   }
   if (!boot) {
-    await call(PAGE.boot, [b64, job.rom.name, job.plan.boot]); run.boots++;
+    await step('boot', [b64, job.rom.name, job.plan.boot ?? {frames: 60}]); run.boots++;
     const d1 = await call(PAGE.digest), data = await call(PAGE.save, 'boot');
     // verified: the saved checkpoint restores to the same state, and a cold boot reproduces it
     await call(PAGE.load, [b64, job.rom.name]); await call(PAGE.import, [data, job.rom.sha256, 'boot']); await call(PAGE.restore, 'boot');
     const d2 = await call(PAGE.digest);
-    await call(PAGE.boot, [b64, job.rom.name, job.plan.boot]); run.boots++; const d3 = await call(PAGE.digest);
-    if (d2 !== d1 || d3 !== d1) { job.state = 'failed'; job.failures.push({at: now(), stage: 'boot checkpoint', error: 'the boot is not reproducible (saved ' + d1.slice(0, 12) + ', restored ' + d2.slice(0, 12) + ', cold ' + d3.slice(0, 12) + ')'}); return saveJob(root, job); }
-    boot = {format: 'NESForgeAgentCheckpoint', version: 1, key, rom: job.rom.sha256, editor: editorSha, mapper: loaded.mapper, frame: data.frame, digest: d1, checkpoint: data,
+    await step('boot', [b64, job.rom.name, job.plan.boot ?? {frames: 60}]); run.boots++; const d3 = await call(PAGE.digest);
+    if (d2 !== d1 || d3 !== d1) throw Error('the boot is not reproducible (saved ' + d1.slice(0, 12) + ', restored ' + d2.slice(0, 12) + ', cold ' + d3.slice(0, 12) + ')');
+    boot = {format: 'NESForgeAgentCheckpoint', version: 1, key, rom: job.rom.sha256, editor: editorSha, mapper, frame: data.frame, digest: d1, checkpoint: data,
       verified: {method: 'restored state and a cold boot both equal the saved state (evidence digest)', at: now()}, created: now()};
     writeAtomic(bootFile, JSON.stringify(boot));
     await call(PAGE.import, [data, job.rom.sha256, 'boot']);
     job.checkpoint.boot = {source: 'created', verified: boot.verified, frame: boot.frame, digest: d1};
   }
-  saveJob(root, job);
-  // ---- targets ----
-  for (let i = 0; i < job.plan.targets.length; i++) {
-    if (job.results.some(r => r.index === i && r.sub === undefined) || job.exploration?.some(e => e.target === i)) continue; // finished in an earlier run
-    const fresh = loadJob(root, job.id); if (fresh.control) job.control = fresh.control;
-    if (job.control === 'pause') { job.state = 'paused'; delete job.control; run.ended = now(); return saveJob(root, job); }
-    if (job.control === 'cancel' || stop()) { job.state = job.control === 'cancel' ? 'cancelled' : 'interrupted'; delete job.control; run.ended = now(); return saveJob(root, job); }
-    if (Date.now() - started > job.limits.maxJobMs) { job.state = 'paused'; job.failures.push({at: now(), stage: 'limit', error: 'paused at the job time limit (' + Math.round(job.limits.maxJobMs / 1000) + ' s); resume to continue'}); run.ended = now(); return saveJob(root, job); }
-    if (job.plan.targets[i].explore) { await exploreTarget(root, job, i, session, b64, editorSha, key); saveJob(root, job); continue; }
-    const target = job.plan.targets[i], tHash = sha(JSON.stringify(target)).slice(0, 24), tFile = path.join(ckDir, 'targets', tHash + '.json'), t0 = Date.now();
-    job.progress.current = target.label; saveJob(root, job);
-    let record = null, source = 'computed', reached = {reached: true, frames: 0};
-    const saved = fs.existsSync(tFile) ? readJson(tFile) : null;
-    if (saved) {
-      try { await call(PAGE.import, [saved.checkpoint, job.rom.sha256, 'target']); await call(PAGE.restore, 'target'); record = await call(PAGE.capture, target.label);
-        if (record.digests.all !== saved.digest) throw Error('restored target differs from its recorded capture');
-        source = 'target checkpoint'; reached = saved.reached; run.targetsFromCheckpoint++;
-      } catch (e) { job.failures.push({at: now(), stage: target.label, error: 'target checkpoint not used: ' + e.message}); record = null; fs.rmSync(tFile, {force: true}); }
-      await call(PAGE.release, 'target');
+  publishProgress(root, job);
+  return {key, ckDir, boot};
+}
+async function runJob(root, selected, session, editorSha, stop) {
+  const clock = performance.now(), job = withStore(root, () => {
+    const fresh = loadJob(root, selected.id);
+    if (!['queued','interrupted'].includes(fresh.state)) return null;
+    fresh.state = 'running';
+    return saveJob(root, fresh);
+  });
+  if (!job) return loadJob(root, selected.id);
+  const deadline = clock + job.limits.maxJobMs, dir = jobDir(root, job.id);
+  const run = {started: now(), worker: process.pid, editorSha256: editorSha, boots: 0, restoredFromDisk: false, targetsFromCheckpoint: 0, targetsComputed: 0};
+  job.runs.push(run);
+  const finish = (state = null) => settleJob(root, job, run, stop, clock, deadline, state);
+  const {call} = session;
+  const step = (name, args) => call(PAGE[name], [...args, Math.max(0, Math.floor(deadline - performance.now()))]);
+  try {
+    const romBytes = fs.readFileSync(path.join(root, 'roms', job.rom.sha256 + '.nes'));
+    if (sha(romBytes) !== job.rom.sha256) throw Error('stored cartridge SHA-256 mismatch');
+    if (sha(JSON.stringify(job.plan)) !== job.planSha256) throw Error('stored plan SHA-256 mismatch');
+    validatePlan(job.plan, job.rom.sha256);
+    if ((job.editorSha256Expected && job.editorSha256Expected !== editorSha) ||
+        (job.editorSha256 && job.editorSha256 !== editorSha)) throw Error('job belongs to another editor build');
+    job.editorSha256 = editorSha;
+    publishProgress(root, job);
+    const stopped = finish(); if (stopped) return stopped;
+    const b64 = romBytes.toString('base64');
+    const loaded = await call(PAGE.load, [b64, job.rom.name]).catch(e => ({error: e.message}));
+    if (loaded.error || !loaded.loaded) throw Error('the emulator could not load this ROM: ' + (loaded.error || 'mapper ' + job.rom.header.mapperFromHeader));
+    job.rom.mapperEmulated = loaded.mapper;
+    // a dump Forge recognizes by its SHA-256 is named (identity only: the header is still reported as it is)
+    if (!job.compatibility.some(c => c.kind === 'identity')) {
+      const known = await call(PAGE.recognize, job.rom.sha256).catch(() => null);
+      if (known) { const label = known.name || known.title; job.compatibility.push({kind: 'identity', state: 'recognized dump', resolved: true, detail: 'this exact file (SHA-256) is a dump Forge recognizes: ' + label});
+        for (const c of job.compatibility) if (c.kind === 'header') c.detail += ' The file is a recognized dump (' + label + ').'; }
     }
-    if (!record) {
-      try { await call(PAGE.restore, 'boot'); reached = await call(PAGE.target, target); record = await call(PAGE.capture, target.label); run.targetsComputed++;
-        const data = await call(PAGE.save, 'target-save');
-        writeAtomic(tFile, JSON.stringify({format: 'NESForgeAgentCheckpoint', version: 1, key, target: tHash, label: target.label, digest: record.digests.all, reached, checkpoint: data, created: now(),
-          verified: {method: 'state at capture, reached from the verified boot checkpoint; reuse requires the same capture digest'}}));
-        await call(PAGE.release, 'target-save');
-        if (job.verify === 'cold') { await call(PAGE.boot, [b64, job.rom.name, job.plan.boot]); run.boots++; await call(PAGE.target, target); const cold = await call(PAGE.digest);
-          // the digest of a plain capture equals the evidence digest: the same sections, without pixels or scene
-          if (cold !== record.digests.all) throw Error('a cold boot did not reproduce this target (' + cold.slice(0, 12) + ' vs ' + record.digests.all.slice(0, 12) + ')');
-          await call(PAGE.import, [boot.checkpoint, job.rom.sha256, 'boot']); }
-      } catch (e) { job.failures.push({at: now(), stage: target.label, error: String(e.message).slice(0, 300)}); job.progress.failed = (job.progress.failed || 0) + 1; saveJob(root, job); continue; }
+    if (!job.compatibility.some(c => c.kind === 'mapper')) job.compatibility.push({kind: 'mapper', state: loaded.mapper === job.rom.header.mapperFromHeader ? 'emulated' : 'emulated as ' + loaded.mapper, detail: 'the emulator runs mapper ' + loaded.mapper});
+    let bootState;
+    for (let i = 0; i < job.plan.targets.length; i++) {
+      if (job.results.some(r => r.index === i && r.sub === undefined) || job.exploration?.some(e => e.target === i && (!e.outcome || e.outcome === 'completed'))) continue;
+      const stopped = finish(); if (stopped) return stopped;
+      job.progress.current = job.plan.targets[i].label || 'Target ' + (i + 1);
+      publishProgress(root, job);
+      if (job.plan.targets[i].explore) {
+        await exploreTarget(root, job, i, session, b64, editorSha, stop, deadline);
+        const stoppedAfterTarget = finish(); if (stoppedAfterTarget) return stoppedAfterTarget;
+        bootState = null; // A cold exploration can reset the browser's checkpoint handles.
+        continue;
+      }
+      bootState ??= await prepareBoot(root, job, run, session, b64, editorSha, loaded.mapper, step);
+      const {key, ckDir, boot} = bootState;
+      const target = job.plan.targets[i], tHash = sha(JSON.stringify(target)).slice(0, 24), tFile = path.join(ckDir, 'targets', tHash + '.json'), t0 = Date.now();
+      let record = null, source = 'computed', reached = {reached: true, frames: 0};
+      const saved = checkedCheckpoint(tFile, data => data.key === key && data.target === tHash, job, target.label);
+      if (saved) {
+        try { await call(PAGE.import, [saved.checkpoint, job.rom.sha256, 'target']); await call(PAGE.restore, 'target'); record = await call(PAGE.capture, target.label);
+          if (record.digests.all !== saved.digest) throw Error('restored target differs from its recorded capture');
+          source = 'target checkpoint'; reached = saved.reached; run.targetsFromCheckpoint++;
+        } catch (e) { job.failures.push({at: now(), stage: target.label, error: 'target checkpoint not used: ' + e.message}); record = null; fs.rmSync(tFile, {force: true}); }
+        await call(PAGE.release, 'target');
+      }
+      if (!record) {
+        try { await call(PAGE.restore, 'boot'); reached = await step('target', [target]); record = await call(PAGE.capture, target.label); run.targetsComputed++;
+          const data = await call(PAGE.save, 'target-save');
+          await call(PAGE.release, 'target-save');
+          if (job.verify === 'cold') { await step('boot', [b64, job.rom.name, job.plan.boot ?? {frames: 60}]); run.boots++; await step('target', [target]); const cold = await call(PAGE.digest);
+            if (cold !== record.digests.all) throw Error('a cold boot did not reproduce this target (' + cold.slice(0, 12) + ' vs ' + record.digests.all.slice(0, 12) + ')');
+            await call(PAGE.import, [boot.checkpoint, job.rom.sha256, 'boot']); }
+          writeAtomic(tFile, JSON.stringify({format: 'NESForgeAgentCheckpoint', version: 1, key, target: tHash, label: target.label, digest: record.digests.all, reached, checkpoint: data, created: now(),
+            verified: {method: 'state at capture, reached from the verified boot checkpoint; reuse requires the same capture digest'}}));
+        } catch (e) {
+          const stopped = finish(); if (stopped) return stopped;
+          job.failures.push({at: now(), stage: target.label, error: String(e.message).slice(0, 300)});
+          job.progress.failed = (job.progress.failed || 0) + 1;
+          publishProgress(root, job);
+          continue;
+        }
+      }
+      const name = String(i).padStart(3, '0'), rgba = Buffer.from(record.rendered.rgba, 'base64');
+      if (sha(rgba) !== record.rendered.framebufferSha256) throw Error('screenshot pixels differ from the record');
+      const {rgba: _drop, ...rendered} = record.rendered; const stored = {...record, rendered, provenance: {job: job.id, plan: {name: job.plan.name, sha256: job.planSha256, target: i, targetSha256: tHash},
+        emulatorBuild: editorSha, execution: {source, reached, boots: run.boots, checkpointKey: key, worker: 'agent-lab capture_worker v0.4'}}};
+      writeAtomic(path.join(dir, 'frames', name + '.png'), png(rgba));
+      writeAtomic(path.join(dir, 'frames', name + '.json'), JSON.stringify(stored));
+      job.results.push({index: i, label: target.label, file: 'frames/' + name + '.json', png: 'frames/' + name + '.png', digest: record.digests.all, frame: record.frame, ms: Date.now() - t0, source, reached: reached.reached,
+        synchronization: record.synchronization.state, synchronizationReason: record.synchronization.reason || null, scene: !!record.scene, split: !!record.ppu.split && !['fetch', 'chr-ram'].includes(record.spritePatternsAt)});
+      job.results.sort((a, b) => a.index - b.index);
+      job.progress.done = job.results.filter(x => x.sub === undefined).length +
+        (job.exploration || []).filter(x => !x.outcome || x.outcome === 'completed').length;
+      publishProgress(root, job);
     }
-    const name = String(i).padStart(3, '0'), rgba = Buffer.from(record.rendered.rgba, 'base64');
-    if (sha(rgba) !== record.rendered.framebufferSha256) throw Error('screenshot pixels differ from the record');
-    const {rgba: _drop, ...rendered} = record.rendered; const stored = {...record, rendered, provenance: {job: job.id, plan: {name: job.plan.name, sha256: job.planSha256, target: i, targetSha256: tHash},
-      emulatorBuild: editorSha, execution: {source, reached, boots: run.boots, checkpointKey: key, worker: 'agent-lab capture_worker v0.4'}}};
-    writeAtomic(path.join(dir, 'frames', name + '.png'), png(rgba));
-    writeAtomic(path.join(dir, 'frames', name + '.json'), JSON.stringify(stored));
-    job.results.push({index: i, label: target.label, file: 'frames/' + name + '.json', png: 'frames/' + name + '.png', digest: record.digests.all, frame: record.frame, ms: Date.now() - t0, source, reached: reached.reached,
-      synchronization: record.synchronization.state, synchronizationReason: record.synchronization.reason || null, scene: !!record.scene, split: !!record.ppu.split && !['fetch', 'chr-ram'].includes(record.spritePatternsAt)});
-    job.results.sort((a, b) => a.index - b.index); job.progress.done = job.results.length; saveJob(root, job);
+    const completed = job.progress.done > 0;
+    return finish(completed ? 'completed' : 'failed');
+  } catch (error) {
+    job.failures.push({at: now(), stage: 'worker', error: String(error.message).slice(0, 400)});
+    return finish() || finish('failed');
   }
-  job.progress.current = null; run.ended = now(); run.ms = Date.now() - started;
-  // an exploration that found nothing new has still done its work (its stop reason says why it stopped); a job that
-  // finished does not mean the ROM is recovered: Forge's recovery ledger keeps that apart
-  job.state = job.results.length || (job.exploration || []).length ? 'completed' : 'failed'; if (job.state === 'completed') job.completed = now();
-  return saveJob(root, job);
 }
 // the results bundle Forge imports (validated there again)
 function bundle(root, id) {
   const job = loadJob(root, id), dir = jobDir(root, id);
   return {format: 'NESForgeInvestigationResults', version: 1, job: {id: job.id, state: job.state, rom: job.rom, plan: {name: job.plan.name, source: job.planSource, sha256: job.planSha256, method: job.plan.method || null},
-    editorSha256: job.editorSha256, checkpoint: job.checkpoint, compatibility: job.compatibility, failures: job.failures, runs: job.runs, created: job.created, completed: job.completed || null},
+    editorSha256: job.editorSha256, checkpoint: job.checkpoint, exploration: job.exploration || [], compatibility: job.compatibility, failures: job.failures, runs: job.runs, created: job.created, completed: job.completed || null},
     records: job.results.map(r => ({record: readJson(path.join(dir, r.file)), png: fs.readFileSync(path.join(dir, r.png)).toString('base64')}))};
 }
 
 // ---------- the worker loop ----------
 async function workerLoop(root, forgePath, {once = false, state}) {
   const lock = path.join(root, 'worker.lock');
-  if (fs.existsSync(lock)) { const other = readJson(lock); if (other.pid !== process.pid && pidAlive(other.pid)) throw Error('another worker (pid ' + other.pid + ') is using ' + root); }
-  writeAtomic(lock, JSON.stringify({pid: process.pid, started: now(), host: os.hostname()}));
+  withStore(root, () => {
+    const other = readOptional(lock);
+    if (other && pidAlive(other.pid)) throw Error('another worker (pid ' + other.pid + ') is using ' + root);
+    writeAtomic(lock, JSON.stringify({pid: process.pid, started: now(), host: os.hostname()}));
+    for (const job of listJobs(root)) {
+      if (job.state !== 'running') continue;
+      job.progress.current = null;
+      job.state = job.control === 'cancel' ? 'cancelled' : job.control === 'pause' ? 'paused' : 'interrupted';
+      delete job.control;
+      (job.interruptions ||= []).push({at: now(), atTarget: job.progress.done, detail: 'the worker stopped while this job was running; unfinished targets can be resumed'});
+      saveJob(root, job);
+    }
+  });
   try { os.setPriority(0, 10); } catch (_) { /* priority is a courtesy */ }
-  // jobs a previous worker left running are interrupted, and resume where they stopped
-  for (const job of listJobs(root)) if (job.state === 'running') { job.state = 'interrupted'; (job.interruptions = job.interruptions || []).push({at: now(), atTarget: job.progress.done, detail: 'the worker stopped while this job was running; it resumes at its first unfinished target'}); saveJob(root, job); }
-  const editorSha = sha(fs.readFileSync(forgePath));
   let session = null;
   const stop = () => state.stopping;
   try {
+    const editorSha = sha(fs.readFileSync(forgePath));
     while (!state.stopping) {
       const next = listJobs(root).find(j => j.state === 'queued' || j.state === 'interrupted');
       if (!next) { state.current = null; if (once) break; await new Promise(r => setTimeout(r, 1000)); continue; }
       state.current = next.id; log('job', next.id, next.state === 'interrupted' ? '(resuming)' : '', next.rom.name, '·', next.plan.name);
       if (!session) session = await openSession(forgePath);
-      try { const done = await runJob(root, next, session, editorSha, stop); log('job', done.id, done.state, done.results.length + '/' + done.progress.targets, 'frames'); }
-      catch (e) { const job = loadJob(root, next.id); job.state = 'failed'; job.failures.push({at: now(), stage: 'worker', error: String(e.message).slice(0, 400)}); saveJob(root, job); log('job', job.id, 'failed:', e.message);
-        try { await session.browser.close(); } catch (_) {} session = null; }
+      const done = await runJob(root, next, session, editorSha, stop);
+      log('job', done.id, done.state, done.progress.done + '/' + done.progress.targets, 'targets');
       if (once && !listJobs(root).some(j => j.state === 'queued' || j.state === 'interrupted')) break;
     }
-  } finally { try { await session?.browser.close(); } catch (_) {} fs.rmSync(lock, {force: true}); state.current = null; }
+  } finally { try { await session?.browser.close(); } catch (_) {} withStore(root, () => { if (readOptional(lock)?.pid === process.pid) fs.unlinkSync(lock); }); state.current = null; }
 }
 
 // ---------- the local API (loopback only; paired, signed requests) ----------
@@ -411,10 +744,12 @@ function serve(root, forgePath, port) {
         if (req.method === 'POST' && url.pathname === '/pair') { const a = JSON.parse(body || '{}'); const c = sec.pair(a.code, a.name, req.headers.origin); log('paired client', c.id, c.name); return reply(200, {clientId: c.id, secret: c.secret, workerId}); }
         const auth = sec.authorize(req, url.pathname + url.search, body); if (auth.status) return reply(auth.status, {error: auth.error});
         if (req.method === 'GET' && url.pathname === '/status') return reply(200, {format: 'NESForgeAgentStatus', version: 2, worker: {id: workerId, pid: process.pid, started: state.started, state: state.current ? 'running' : 'idle', current: state.current, editorSha256: editorSha}, client: auth.client ? {id: auth.client.id, name: auth.client.name} : null, jobs: listJobs(root).map(summary)});
-        if (req.method === 'POST' && url.pathname === '/jobs') { const a = JSON.parse(body || '{}'); const r = enqueue(root, {romBytes: Buffer.from(String(a.rom || ''), 'base64'), romName: a.name, planSpec: typeof a.plan === 'string' ? a.plan : undefined, plan: typeof a.plan === 'object' ? a.plan : undefined, verify: a.verify === 'cold' ? 'cold' : 'restore', editorSha, requestedBy: auth.client?.id || 'admin', reason: typeof a.reason === 'string' ? a.reason.slice(0, 40) : null, allowDuplicate: a.rerun === true}); return reply(r.duplicate ? 200 : 201, {...summary(r.job), duplicate: !!r.duplicate}); }
+        if (req.method === 'POST' && url.pathname === '/jobs') { const a = JSON.parse(body || '{}');
+          if (a.plan !== undefined && typeof a.plan !== 'string' && !object(a.plan)) throw Error('plan must be a selector or an object');
+          const r = enqueue(root, {romBytes: Buffer.from(String(a.rom || ''), 'base64'), romName: a.name, planSpec: typeof a.plan === 'string' ? a.plan : undefined, plan: typeof a.plan === 'object' ? a.plan : undefined, verify: a.verify === 'cold' ? 'cold' : 'restore', editorSha, requestedBy: auth.client?.id || 'admin', reason: typeof a.reason === 'string' ? a.reason.slice(0, 40) : null, allowDuplicate: a.rerun === true}); return reply(r.duplicate ? 200 : 201, {...summary(r.job), duplicate: !!r.duplicate}); }
         if (req.method === 'POST' && parts[0] === 'jobs' && parts[1] && ['pause', 'resume', 'cancel'].includes(parts[2]) && parts.length === 3) return reply(200, summary(control(root, parts[1], parts[2])));
         if (req.method === 'GET' && parts[0] === 'jobs' && parts[1] && parts[2] === 'bundle') return reply(200, bundle(root, parts[1]));
-        if (req.method === 'GET' && parts[0] === 'jobs' && parts[1] && parts[2] === 'rom') { const job = loadJob(root, parts[1]); return reply(200, {name: job.rom.name, sha256: job.rom.sha256, rom: fs.readFileSync(path.join(root, 'roms', job.rom.sha256 + '.nes')).toString('base64')}); }
+        if (req.method === 'GET' && parts[0] === 'jobs' && parts[1] && parts[2] === 'rom') { const job = loadJob(root, parts[1]); const bytes = fs.readFileSync(path.join(root, 'roms', job.rom.sha256 + '.nes')); if (sha(bytes) !== job.rom.sha256) throw Error('stored cartridge SHA-256 mismatch'); return reply(200, {name: job.rom.name, sha256: job.rom.sha256, rom: bytes.toString('base64')}); }
         if (req.method === 'DELETE' && parts[0] === 'clients' && parts[1] && (auth.who === 'admin' || auth.client?.id === parts[1])) return reply(200, {revoked: sec.revoke(parts[1])});
         return reply(404, {error: 'unknown request'});
       } catch (e) { return reply(e.status || 400, {error: String(e.message).slice(0, 300)}); }
@@ -438,7 +773,7 @@ if (require.main === module) (async () => {
     const root = openRoot(opt('root'));
     if (command === 'pair') { console.log('pairing code ' + newPairing(root) + ' · valid 10 minutes, single use (a running worker accepts it)'); return; }
     if (command === 'clients') { const sec = security(root, {port: 0}); if (opt('revoke')) console.log(sec.revoke(opt('revoke')) ? 'revoked ' + opt('revoke') : 'no such client'); else console.log(JSON.stringify(sec.clients(), null, 1)); return; }
-    if (command === 'enqueue') { const rom = opt('rom'); if (!rom) throw Error('give --rom'); const {job} = enqueue(root, {romBytes: fs.readFileSync(rom), romName: path.basename(rom), planSpec: opt('plan'), verify: opt('verify') === 'cold' ? 'cold' : 'restore', maxJobMs: opt('max-job-ms') ? Number(opt('max-job-ms')) : undefined}); console.log(JSON.stringify(summary(job), null, 1)); }
+    if (command === 'enqueue') { const rom = opt('rom'); if (!rom) throw Error('give --rom'); const editor = path.resolve(opt('forge') || 'NES_Forge.html'); const {job} = enqueue(root, {romBytes: fs.readFileSync(rom), editorSha: fs.existsSync(editor) ? sha(fs.readFileSync(editor)) : null, romName: path.basename(rom), planSpec: opt('plan'), verify: opt('verify') === 'cold' ? 'cold' : 'restore', maxJobMs: opt('max-job-ms') ? Number(opt('max-job-ms')) : undefined}); console.log(JSON.stringify(summary(job), null, 1)); }
     else if (command === 'run') { const state = {stopping: false}; process.on('SIGINT', () => { state.stopping = true; }); process.on('SIGTERM', () => { state.stopping = true; }); await workerLoop(root, path.resolve(opt('forge') || 'NES_Forge.html'), {once: flag('once'), state}); }
     else if (command === 'status') console.log(JSON.stringify(listJobs(root).map(summary), null, 1));
     else if (['pause', 'resume', 'cancel'].includes(command)) console.log(JSON.stringify(summary(control(root, opt('job'), command)), null, 1));

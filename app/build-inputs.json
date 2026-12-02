@@ -1,12 +1,17 @@
 {
   "release": "nes-forge-integrated-review-5-public",
   "output": "../NES_Forge.html",
-  "sha256": "18adb8b9e3a4d9b9d31a01825027506661dc5ea8187801f415a0d4a18dae3cf2",
+  "sha256": "e3464570d6910264bb62178a764777911def4ec824750c5cad00e7d9dbce1aa9",
   "inputs": [
     {
       "path": "src/shell-prefix.html",
-      "sha256": "0c26b83cdcc65bfbc8a6c180221974d26900a7604422805416083f302ba2134a",
-      "bytes": 65539
+      "sha256": "b629110a5759b7b66258ef401d28193ac42bc0a83fcedc3a5c54080d293732fd",
+      "bytes": 66275
+    },
+    {
+      "path": "src/core/workspace.js",
+      "sha256": "46f2f4d27ebd8027890503eab4f19beee10dc9a8699fb477c29fda663a9763e7",
+      "bytes": 3582
     },
     {
       "path": "src/re/ines-header.js",
@@ -14,9 +19,14 @@
       "bytes": 4913
     },
     {
+      "path": "src/platforms/nes/art-hardware.js",
+      "sha256": "2610d44a53173585eeb472d4e0ea9b252c7bbdeb932bf3841f8eea5569301523",
+      "bytes": 6902
+    },
+    {
       "path": "src/legacy/00-editor.js",
-      "sha256": "8af2719c90d93f7121b6264d00174620fe80efbd97fa6472e49b68a8d8c46bab",
-      "bytes": 192079
+      "sha256": "a622a7270e40f5f8694b728e7f56dd18be9ab2e671053d47e0729b80495385cc",
+      "bytes": 195378
     },
     {
       "path": "src/services/cpu6502-core.js",
@@ -25,8 +35,8 @@
     },
     {
       "path": "src/legacy/01-emulator.js",
-      "sha256": "2fec6691cb26aec5ed7c50f0265dce87c1b249d80064e04e38c29829b1112a3d",
-      "bytes": 51805
+      "sha256": "bc52cd720ae09687a6bdbb9459822237188f0790e254fecc16b33087b897ce48",
+      "bytes": 52591
     },
     {
       "path": "src/legacy/02-interaction-bootstrap.js",
@@ -200,8 +210,8 @@
     },
     {
       "path": "src/services/project-store.js",
-      "sha256": "00285dea99fbaaa91c085ccab6756bcb1be25c833dbbb68fe53c894c010a9b6a",
-      "bytes": 66322
+      "sha256": "da8b97027ecedcc28891fb1d0541689cef6ab19d1c77ff22759214e124ee386e",
+      "bytes": 67622
     },
     {
       "path": "src/audio/audio-compiler.js",
@@ -270,8 +280,28 @@
     },
     {
       "path": "src/services/build-services.js",
-      "sha256": "a6d6f6e2ca29d6b0b3b3f7025c0685bfe868afecab7fca2351b511249a768d22",
-      "bytes": 24875
+      "sha256": "5417ac63d9cc3e4b6486626d4b4bfcf1fa6d18807992e5ced1d3c59c9456ee99",
+      "bytes": 26159
+    },
+    {
+      "path": "src/platforms/nes/artwork/art-raster.js",
+      "sha256": "f7311c4456ee79c9af58d4be621e974f097dd094cb369afdc5b54abfea021a8e",
+      "bytes": 27509
+    },
+    {
+      "path": "src/platforms/nes/artwork/art-palette.js",
+      "sha256": "9fef1d12cdaac716615e04dbb970ab1dbab55db3aa76b2102404f9d475af7a55",
+      "bytes": 23753
+    },
+    {
+      "path": "src/platforms/nes/artwork/art-extended.js",
+      "sha256": "5822c96b98e4689da709edb8b22a1aa900b3c9f29f691fbf39b373605a722b1d",
+      "bytes": 10676
+    },
+    {
+      "path": "src/platforms/nes/artwork/image-engine.js",
+      "sha256": "2c963f475792c759f3b8a67daabc874e74924300309b75ffee61e5e720f7d90e",
+      "bytes": 35843
     },
     {
       "path": "src/services/emulator-bridge.js",
@@ -685,8 +715,8 @@
     },
     {
       "path": "src/services/rom-project.js",
-      "sha256": "31898926792a5b7ca9e429b2db326b354795c3f8b246dae6a6808ad64c68d2a7",
-      "bytes": 10365
+      "sha256": "3965699167702a69b64699e2271039e49258eeb5340651bb89bc798891aa0309",
+      "bytes": 10836
     },
     {
       "path": "src/re/native-block-layout.js",
@@ -850,8 +880,8 @@
     },
     {
       "path": "src/services/project-capabilities.js",
-      "sha256": "8678d81ea25bf2b771842d1e9c95c3aab28061c699f966b44114ae0985c865ae",
-      "bytes": 3779
+      "sha256": "12018e0c197f4a0f9616e8439450ec62147c36ecaa785144703738e82e1d5497",
+      "bytes": 4099
     },
     {
       "path": "src/services/resource-context.js",
@@ -880,8 +910,8 @@
     },
     {
       "path": "src/services/investigation-project.js",
-      "sha256": "15b0fcea8389ef8813f4f3a27578dc07b24a9e096f53bc28fada332698291bac",
-      "bytes": 4904
+      "sha256": "390f99e2ff5e05ef8bcdebb73f0a8bb9e2991519dc6e46ff394026a55893a192",
+      "bytes": 5265
     },
     {
       "path": "src/services/investigated-library.js",
@@ -905,8 +935,8 @@
     },
     {
       "path": "src/re/investigation-ui.js",
-      "sha256": "618fec914e96eecf1ecd3541059ba323e9b5770c887fa73cd4a233853df5e39a",
-      "bytes": 13825
+      "sha256": "68439a0e28d884ce79b183e32d689a0e22b6b496633c01d8314d5c48e066c769",
+      "bytes": 14099
     },
     {
       "path": "src/world/native-world-ui.js",
@@ -960,8 +990,8 @@
     },
     {
       "path": "src/re/project-gateway-ui.js",
-      "sha256": "484de85ce5aa98aee1ae00ae5585e6df521a6c380d796de3d6cce65542f7e628",
-      "bytes": 14687
+      "sha256": "e94b7ab92dc1bd13d84ef5550a915fe0a42833fdac9cda1d8ef937aa26c200c8",
+      "bytes": 16764
     },
     {
       "path": "src/re/native-layout-ui.js",
@@ -1124,9 +1154,14 @@
       "bytes": 15489
     },
     {
+      "path": "src/platforms/nes/target.js",
+      "sha256": "046ff33fe469f70772c33fbd904435948dd87dd6f28ec321f59db5ad8661b29e",
+      "bytes": 2792
+    },
+    {
       "path": "src/services/command-core.js",
-      "sha256": "fbd1ae86598782a616b3e0be9d98ffdd1e2d6d77856c358b69890f36cf8d7a40",
-      "bytes": 29873
+      "sha256": "3e711a510a27fc59836b08ab61ff05ef084ff2244088dbe38a67303a39a89e88",
+      "bytes": 29163
     },
     {
       "path": "src/services/resource-library.js",
@@ -1135,8 +1170,8 @@
     },
     {
       "path": "src/services/library-catalog.js",
-      "sha256": "8f19494b2c7fbae173a1bf8403a241231784534cd5ee7b470b6b408ffb5c7275",
-      "bytes": 71476
+      "sha256": "86f6423276b895b0a6ff2628f8fcb2cc6420b56a4823c5249cbf3c7aeb359575",
+      "bytes": 71473
     },
     {
       "path": "src/services/punch-out-library.js",
@@ -1150,18 +1185,18 @@
     },
     {
       "path": "src/services/frame-evidence.js",
-      "sha256": "881dbd74250a70df7c56f8e7020914bfff8d18530fc67e6f30994645613b83ee",
-      "bytes": 35661
+      "sha256": "0b1c608e3a641569225b8507e9449ec6f2e1ef60343a2f51f73e5beb14f9b029",
+      "bytes": 35960
     },
     {
       "path": "src/services/recovery-explorer.js",
-      "sha256": "5b62914d81eda5dc224a1cac830ea6bbeb19d7b14d0c8510a212ad9467fdb1e2",
-      "bytes": 21749
+      "sha256": "f02e67ad710e26c3e053d2374553c9d8cea33bdeccda6e8d259df7a3a0096eec",
+      "bytes": 23294
     },
     {
       "path": "src/services/recovery-ledger.js",
-      "sha256": "9694301d0a7d3e742e0a832a4c70a7a5bb6e99e1fba50219a8827f8d6caf0861",
-      "bytes": 31757
+      "sha256": "4c851d0431ff70a19698ccb937069543f089345680a4a06bc2709f8632e7a733",
+      "bytes": 41879
     },
     {
       "path": "src/services/pose-links.js",
@@ -1175,23 +1210,38 @@
     },
     {
       "path": "src/services/cad-port-recovery.js",
-      "sha256": "173cb55964cadcd4f2661053738c42a5dfece34bbe45d1de961e32f7cd47bbb2",
-      "bytes": 32116
+      "sha256": "fb5cebff3a7e1ffd22fcf731ce87872b8a78f124816701fe72985fe0dccdb960",
+      "bytes": 38604
     },
     {
       "path": "src/ui/investigation-panel.js",
-      "sha256": "7a614dbd0410774376dbcb6ad2e1d0b9952dc71926154a44e74d1c1b5a556b64",
-      "bytes": 31192
+      "sha256": "ffae6bbdbb051f6814f0d9413e3f5d11796affabf459e2dcdbb8f686b57d4399",
+      "bytes": 35497
     },
     {
       "path": "src/ui/recovery-panel.js",
-      "sha256": "f8964a2c6cdc0180e703ab3b96670cef1b2862cccff49a35365121e0cd780780",
-      "bytes": 8459
+      "sha256": "eb617fbf5fb150da1ff22df11db00da731b21f47d6104ac0b073172cc5eb18b0",
+      "bytes": 10666
+    },
+    {
+      "path": "src/ui/import-recovery.js",
+      "sha256": "b50ee257252e840f93e5aefc05351e627774329e4dd35463bb258176cf65586a",
+      "bytes": 18983
+    },
+    {
+      "path": "src/ui/image-studio.js",
+      "sha256": "de3d7d1286631cf641bb9065ac082b1037045850f4e0822f49c3142f72b21fd7",
+      "bytes": 29800
+    },
+    {
+      "path": "src/ui/image-engine-scene.js",
+      "sha256": "72409c9cf2cce19b0e4cdd8d7c9fa9db2cb77c7809cc815bc10e449269543920",
+      "bytes": 3577
     },
     {
       "path": "src/ui/studio-shell.js",
-      "sha256": "69f1299d9e93fb3fc045203aed7f1bec47d739a7c4f6e8b9d08b44b9112f2fae",
-      "bytes": 32613
+      "sha256": "2d8a3c07b3e683862ce798b1a7d5bcb195f23c82d55fb7667a025ed03e39adaa",
+      "bytes": 33134
     },
     {
       "path": "src/ui/spatial-viewer.js",
@@ -1235,8 +1285,8 @@
     },
     {
       "path": "src/re/experiment-shell.js",
-      "sha256": "69db1a46f9686cf8528b91bf0720a92349c7ed496062ca0f133bcd0e482839a7",
-      "bytes": 75672
+      "sha256": "3007cfb0b7edfd5cceb940b3c24e97f92c8433de7d3f6220355ed24f8152cd52",
+      "bytes": 76495
     },
     {
       "path": "src/re/bus-observer.js",
@@ -1255,8 +1305,8 @@
     },
     {
       "path": "src/re/experiment-sandbox.js",
-      "sha256": "66b7ff95711d42487eaf6d3fa428f3edd909a9a3eda18c56364e401cff882c60",
-      "bytes": 25725
+      "sha256": "5cea151313b46ca41666c4d57fa92ecbf53aa698e047fc7fc07b6624b4908515",
+      "bytes": 26925
     },
     {
       "path": "src/re/experiment-runner.js",
@@ -1275,8 +1325,8 @@
     },
     {
       "path": "src/re/experiment-ui.js",
-      "sha256": "a4585e4f316561611b5baf0d43f1997451d6a6b82556ad0959b4cdad7e8c7e61",
-      "bytes": 29437
+      "sha256": "50ae10bf975917230ae49fec99309a8788f8eeee078c396192e0b8c6bfcf9a8f",
+      "bytes": 29434
     },
     {
       "path": "src/shell-suffix.html",

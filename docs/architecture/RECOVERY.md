@@ -86,12 +86,55 @@ and compared with the rendered frame pixel for pixel.
 | Deep Recovery | 90,000 frames, with CHR RAM tracing |
 | Retry Unresolved Resources | Another seed, with tracing |
 | Investigate Current Emulator State | Captures what the user's emulator shows and keeps the state as a starting point. It never advances or restarts the user's emulator. |
-| Record Gameplay for Recovery | While the user plays, new situations become observations and starting points. Bank changes and area transitions are counted. When recording starts at power-on, the starting points are replayable and traceable. |
+| Record Gameplay for Recovery | While the user plays, new situations become observations and starting points. Bank changes and area transitions are counted. When recording starts at power-on, the starting points are replayable and traceable. Frames that show a translated (CAD-PORT) screen store the display state taken at the entry of the game's NMI handler. When recording stops, the translated layouts are rebuilt with those captures, and the panel names the pages that gained graphics and offers to open them. One capture is written at a time. A frame already in the library is not added again. Failed captures are reported in the panel, in the ledger's blockers and in the console. |
 | Pause | Keeps the states |
 | Resume | Continues from the kept states |
 | Cancel | Keeps what was found |
 
 After a run, the cartridge's CAD-PORT pack is rebuilt with the new evidence, and it replaces the earlier pack.
+
+### The import workflow (Slice 0C, `src/ui/import-recovery.js`)
+
+Importing a ROM with *Open ROM / project / ZIP* shows a **Recovery for this cartridge** section in the Project intake.
+Every store uses the cartridge's SHA-256 as its identity: the Resource Library shelf, the recovery ledger, the
+CAD-PORT pack, and the prepared ROM project (`nativeGame.sourceSha256`, `investigation.source.sha256`).
+
+**The inventory** comes from `RecoveryLedger.inventory(sha)`. It reads the ledger, the reconstruction report, the
+cartridge's translated-layout pack (`CadPortRecovery.inLibrary`) and its captured frames, and stores nothing itself.
+- Each resource is *available* (editable resources exist), *partial* (evidence exists, but nothing editable or not
+  every page) or *unresolved*.
+- Translated definitions without graphics on a CHR RAM cartridge are named as missing runtime graphics.
+- A reimport recognizes earlier recovery evidence from the persistent stores: runs, captured frames, and pages with
+  captured graphics.
+
+**Recover missing resources** offers three of the existing runs:
+- *Quick*: Continue Recovery.
+- *Standard*: Investigate Missing Resources.
+- *Deep*: Deep Recovery.
+
+The section shows progress, reads the inventory again when the run ends, and names what is new.
+
+**Opening resources:**
+- *Open* opens a translated layout's project part.
+- *Open latest as a new scene* adds a captured frame to the open project.
+- *Open ROM project* prepares and imports the project in place. It uses the RE workspace's preparation
+  (`InvestigationUI.preview`) and transactional replacement (`importProject`), through the intake's `prepared-project`
+  route.
+  - A portable ROM project now carries the cartridge's recovered scenes (`CadPortRecovery.editableScenes`: whole
+    parts, up to 24 scenes). The empty *Scratchpad · source CHR RAM unresolved* scene is created only when nothing
+    is recovered.
+  - Native profiles (for example Mega Man's native resources) prepare their own project, as before.
+
+**Edits are kept:**
+- Recovery never changes the open project.
+- *Add new recovered scenes to the open project* adds only scenes it does not have, identified by definition,
+  screen and page. It adds up to 24 per click, in one undo step, and never replaces a scene already in the project.
+
+**What can be written back.** The section separates the two kinds of resource:
+- *Captured or translated copies*: recovered pages and captured frames. No writer puts them into the cartridge.
+- *Native-writable resources*: a recognized native profile writes them back.
+
+The original ROM bytes are always preserved. Build output is the unchanged ROM unless a native writer applies.
 
 ## 4. Dynamic CHR RAM recovery (`src/re/recovery-trace.js`, `src/re/chr-provenance.js`)
 
@@ -151,7 +194,9 @@ The acceptance suite writes back a traced Battletoads tile and replays the game.
 
 **Displayed state.** The explorer samples what a frame *displayed* at the entry of the game's NMI handler. By the end of
 the emulated frame, a game such as Battletoads has already started writing the next frame's nametables. Matching at
-frame end missed Battletoads Level 1 entirely; at NMI entry it matches on every frame.
+frame end missed Battletoads Level 1 entirely; at NMI entry it matches on every frame. Recovery runs and gameplay
+recording take this state the same way (`RecoveryExplorer.displayedNow`). *Investigate Current Emulator State* still
+reads the state at frame end.
 
 **World organization.** This comes from the transitions a run observed:
 - **Areas:** palettes the game used.
@@ -230,3 +275,59 @@ only with evidence, never because library entries exist.
 - **World maps** are organized by area, scrolling and transitions. Screens are not stitched.
 - **Commercial discovery:** the metatile finder's hypotheses (2×2 tables) did not explain Castlevania's or Mega Man 2's
   blocks in the inputs tried. Those runs end inconclusive, every tested hypothesis falsified, and nothing is claimed.
+
+## AL-REC-02 agent execution contract
+
+The existing command registry exposes `recovery.inventory({sha256})`. It returns
+`NESForgeRecoveryInventory` v1 from the same ledger and library as the intake. The SHA-256 is required.
+If Forge has the cartridge bytes, inventory verifies their SHA-256 before using them for mapper or
+native-adapter metadata. The result contains resource states, counts, evidence identifiers and
+provenance metadata. It contains no cartridge bytes. An agent needs access to the editor profile
+containing the ledger and Resource Library. The isolated local CLI can describe the schema and read
+its own session.
+
+The four `recovery.continue`, `recovery.missing`, `recovery.deep` and `recovery.retry` commands
+accept an optional integer `frames` from 1 through their existing mode limits of 20,000, 30,000,
+90,000 and 20,000 respectively. The explorer charges cold boot scripts and continuation macros
+against one frame budget. It checks the monotonic clock and stop signals before advancing frames.
+The state cap counts encoded archive cells, and the observations cap is enforced before capture.
+A sub-seed budget returns a valid bounded stop, including zero cells when appropriate. Browser
+CHR-RAM tracing uses the same deadline and frame allowance as discovery, with part of the allowance
+reserved for replay. Receipts distinguish exploration and trace frames. A frame already started
+can finish before the next deadline check. Capture serialization and receipt publication are
+bookkeeping and can finish after the execution deadline.
+
+The worker independently validates `NESForgeCapturePlan` v1 and any cartridge hash match before
+queueing. Local or paired authority and existing review boundaries apply. The typed
+`experiment.discoverMetatiles.approve` flag still requires affirmative approval for an owner-local
+cartridge. The `library.completeCatalog.manual` and `recovery.record.on` arguments are booleans.
+Exploration-only worker plans skip the separate capture-plan boot. Legacy scripted capture jobs
+retain their existing boot, target and cold-checkpoint paths.
+
+| Worker operation | Behavior |
+| --- | --- |
+| Pause and resume | A queued pause takes effect immediately. A running pause preserves the completed target and stops before another begins. A later resume starts the first unfinished target, including after a worker restart. |
+| Cancel | An active exploration polls for cancellation and can return partial evidence. A legacy scripted capture applies the control at the target boundary. Cancellation takes priority over pause. |
+| Progress and terminal writes | Short serialized filesystem transactions preserve a control accepted by another worker request or CLI process. Recovery after a worker restart applies any control left in the job snapshot. |
+| Continuation state | Each referenced checkpoint binds ROM and editor build and seals archive and known signatures in one snapshot. Evidence and checkpoint are staged before the atomic job receipt. An unreferenced staged file cannot become a continuation. Missing, damaged or mismatched checkpoints cause a reported cold recomputation. Unsealed AL-REC-01 archive files remain on disk for inspection. |
+| Receipt | `jobs[].exploration` in `/status` and `job.exploration` in a `NESForgeInvestigationResults` v1 bundle carry additive `NESForgeRecoveryContinuationReceipt` v1 objects. They contain ROM, build, plan and target digests, outcome, stop code and reason, executed frames and budget, and observed/recorded counts. The checkpoint records the requested and actual input archive digests, staleness, disposition, reason and output digests. A zero-frame stop can carry the input checkpoint forward. A job retains the latest committed checkpoint file and keeps earlier receipts. |
+
+The editor applies the existing `library.importInvestigation` validation and idempotent import rules.
+Worker execution and Forge replay are same-engine evidence. Independent verification and any
+promotion still require their own review. The standalone editor uses offline bundled modules.
+Forge Image Engine remains the shared graphics processing direction. See the separate
+[AL-EXP-02 receipt-free panel issue](AL_EXP_02_RECEIPT_FREE_PANEL.md).
+
+### Owner-pinned continuations
+
+AL-AGENT-01 uses the existing one-target explore plan with an exact cartridge match. An optional
+`explore.requireCheckpointSha256` binds the continuation to both `explore.from` (the archive digest)
+and the sealed checkpoint digest. The worker checks the first target at enqueue and checks each
+pinned target again before exploration. A mismatch blocks the authorized run. Unpinned recovery
+plans retain their existing checkpoint recovery behavior. A restored receipt includes
+`checkpoint.inputCheckpointSha256` alongside the input archive digest.
+
+The Agent Lab demo observes the approved job through the existing pairing, stages its exact bundle
+inside the editor, and submits it with separate operator approval through `library.importInvestigation`.
+Model proposals and deterministic evidence remain separate in the local investigation journal.
+See [the local demo guide](../../tools/agent-lab/CLOSED_LOOP_QWEN.md).

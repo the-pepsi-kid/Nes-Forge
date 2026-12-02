@@ -12,9 +12,10 @@ const services=Forge.services;
 const titleByKind={'punch-out':'Punch-Out',contra:'Contra',ff:'Final Fantasy',megaman:'Mega Man',metroid:'Metroid',lolo:'Adventures of Lolo','river-city':'River City Ransom',shadowgate:'Shadowgate'};
 function describe(project=S){
  const backend=services.BuildGraph.backendFor(project),native=project.nativeGame;
- const buildSceneSet=backend==='packed'||backend==='single-room';
+ const extendedArt = backend === 'native-art' && services.NativeArtExtended.selected(project);
+ const buildSceneSet=backend==='packed'||backend==='single-room'||backend==='native-art';
  const result={backend,kind:'author',label:'Original NES Forge game',title:'NES Forge',nativeWorld:false,locationFields:false,
-  preservationOnly:false,buildSceneSet,scope:'Generated '+(backend==='world'?'World runtime':backend==='single-room'?'single-room runtime':backend==='unpacked-custom'?'custom assembly with active CHR':'Scene viewer / custom assembly')+'; existing compiler checks apply.',writers:[]};
+  preservationOnly:false,buildSceneSet,scope:'Generated '+(backend==='native-art'?(extendedArt?'native MMC5 artwork viewer':'native MMC3 artwork viewer'):backend==='world'?'World runtime':backend==='single-room'?'single-room runtime':backend==='unpacked-custom'?'custom assembly with active CHR':'Scene viewer / custom assembly')+'; existing compiler checks apply.',writers:[]};
  if(!native){
   if(project.investigation){result.kind='inspection';result.label='Investigated source · authored output';}
  }else{
@@ -42,7 +43,7 @@ function describe(project=S){
   }
   result.label=result.preservationOnly?'Preserved ROM · unchanged output':result.title+' · bounded native editing';
  }
- result.buildSceneSetReason=buildSceneSet?'Select and order up to seven Scenes for this generated build.':native?
+ result.buildSceneSetReason=buildSceneSet?(backend==='native-art'?'Select and order up to '+(extendedArt?9:15)+' Scenes, subject to CHR capacity.':'Select and order up to seven Scenes for this generated build.'):native?
   'Native output uses its verified source bindings and writers. Scene inclusion and order do not select native content.':backend==='world'?
   'World output follows saved World and player dependencies. Scene inclusion and order are not used.':
   'Unpacked custom assembly uses the active CHR buffers. Scene inclusion and order are not used.';

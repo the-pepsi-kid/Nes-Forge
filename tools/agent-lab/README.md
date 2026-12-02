@@ -49,6 +49,13 @@ restarts. Two remembered options make the loop hands-free:
 
 How the worker behaves:
 
+- **Recovery continuations** accept strictly validated `explore` targets inside the same capture plan. The
+  status and bundle contain versioned, metadata-only `exploration` receipts. Each reports the actual
+  frame count, stop reason, source identities and checkpoint disposition. A pause acknowledged during
+  execution survives a progress write and applies before the next target. The browser's
+  `recovery.inventory({sha256})` reads the same metadata as the intake. See the
+  [agent execution contract](../../docs/architecture/RECOVERY.md#al-rec-02-agent-execution-contract).
+
 - **Plans** (`plans/*.json`, `NESForgeCapturePlan`) are data, not code. A target's input spans may also write RAM
   (`{from, to, ram: {address: value}}`, written before every frame of the span):
   - `generic.json`: any emulated mapper, no game knowledge.
@@ -167,3 +174,11 @@ CAD-PORT-01 uses the same FCEUX driver to observe translated CadEditor layouts o
 `python -m unittest discover -s tools/agent-lab/tests -v` runs seven synthetic/unit checks, including a forgery of an extracted-bank hash and a simulated loopback model. An additional local test against a user-provided Ninja Gaiden ROM (SHA-256 prefix `07d9e57e3518`) returned **48 scene/context entries, 202 poses, 83 scripts**, via `GameRENative.inspect`. This does **not** establish room pixel parity, enemy AI, scene writeback, or complete audio conversion. The public HTML's separate sanitized build still requires an end-to-end real-ROM rerun before release claims.
 
 Next acceptance: prove an actual scene import, editing persistence and native patch/rebuild **against the original ROM**. Agent Lab is not the single-file user editor and has no automatic GitHub push. See the [architecture](../../docs/architecture/ROM_ASSET_ARCHITECTURE.md) and [delivery board](../../docs/architecture/AGENT_LAB_DELIVERY.md).
+
+## AL-AGENT-01 closed-loop demonstration
+
+The opt-in authored-fixture run is described in [Run the Agent Lab demo with local Qwen](CLOSED_LOOP_QWEN.md).
+The model can propose one bounded continuation and request intake. Pairing, exact single-use execution and intake
+approvals, and the deterministic library validation remain separate. A pending follow-up is journaled for a human
+reviewer. The journal separates model proposals from worker and QA findings. The legacy batch commands and the
+standalone offline editor use their existing paths.

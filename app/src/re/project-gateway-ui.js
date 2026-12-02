@@ -8,6 +8,8 @@ const open=el('button','projectGatewayOpen','Open ROM / project / ZIP'),file=el(
 $('areaLibraryOpen').before(open,file);open.onclick=()=>file.click();
 const panel=el('details','projectGatewayPanel'),summary=el('summary',null,'Project intake'),status=el('p','projectGatewayStatus'),identity=el('p','projectGatewayIdentity'),scroll=el('div'),table=el('table','projectGatewayCapabilities'),actions=el('div','projectGatewayActions'),notes=el('p','projectGatewayNotes'),coverage=el('div','projectGatewayCoverage');
 panel.hidden=true;status.setAttribute('role','status');scroll.className='gateway-scroll';scroll.appendChild(table);panel.append(summary,status,identity,scroll,coverage,actions,notes);$('sceneContext').before(panel);
+// Slice 0C: what is recovered for this cartridge, and recovery, in the same intake (src/ui/import-recovery.js)
+const recoveryBox=el('div','projectGatewayRecovery');scroll.after(recoveryBox);
 const style=el('style');style.textContent='#projectGatewayPanel{flex:1 0 100%;width:100%;box-sizing:border-box;font:12px/1.5 system-ui;padding:8px 10px;border-top:1px solid var(--bdr);overflow-wrap:anywhere}#projectGatewayPanel[hidden]{display:none}#projectGatewayPanel summary{cursor:pointer;color:#a6e4d4}#projectGatewayPanel .gateway-scroll{max-height:260px;overflow:auto}#projectGatewayPanel table{border-collapse:collapse;width:100%;min-width:600px}#projectGatewayPanel td,#projectGatewayPanel th{text-align:left;vertical-align:top;border:1px solid var(--bdr);padding:6px}#projectGatewayActions{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}#projectGatewayActions button{min-height:44px;max-width:100%;white-space:normal}#projectGatewayIdentity{font-family:monospace;font-size:10px}';document.head.appendChild(style);
 const guard=()=>({epoch:store.state.epoch,snapshot:store.serialize()});
 function fresh(){
@@ -30,7 +32,8 @@ function message(text){status.textContent=text;}
 function cachedFile(bytes,name){return {name,size:bytes.length,arrayBuffer:async()=>bytes.slice().buffer};}
 function render(){
  if(disposeExtraction){disposeExtraction();disposeExtraction=null;}
- table.replaceChildren();actions.replaceChildren();coverage.replaceChildren();notes.textContent='';if(!current)return;
+ table.replaceChildren();actions.replaceChildren();coverage.replaceChildren();recoveryBox.replaceChildren();notes.textContent='';if(!current)return;
+ if(current.kind==='rom'){const receipt=current;services.ImportRecoveryUI?.mount(recoveryBox,receipt,{read:()=>services.ProjectGateway.read(receipt),route,isCurrent:()=>current===receipt});}
  identity.textContent=current.source.name+' · '+current.source.byteLength+' bytes · '+current.profile+' · SHA-256 '+current.source.sha256;
  const head=el('tr');for(const label of ['Resource','Inspect','Edit','Rebuild'])head.appendChild(el('th',null,label));table.appendChild(head);
  for(const row of current.rows){const tr=el('tr');for(const key of ['resource','inspect','edit','build'])tr.appendChild(el('td',null,row[key]));table.appendChild(tr);}
@@ -106,7 +109,8 @@ function registerInLibrary(bytes,name,mode='full',prefix=''){
     if(mode==='full'&&/not enough browser storage/.test(e.message)){const b=el('button',null,'Register index-only');b.type='button';b.onclick=()=>registerInLibrary(bytes,name,'index-only',prefix);libraryLine.append(' ',b);}});
 }
 async function route(id){
- check();if(!current.actions.some(a=>a.id===id))throw Error('This source does not support that action.');
+ // prepared-project: the ROM project preparation, imported in place (offered wherever Prepare ROM project is)
+ check();if(!current.actions.some(a=>a.id===id||id==='prepared-project'&&a.id==='rom-project'))throw Error('This source does not support that action.');
  const receipt=current,own=generation,{bytes,project}=services.ProjectGateway.read(receipt),input=cachedFile(bytes,receipt.source.name),valid=()=>generation===own&&current===receipt;
  const verify=()=>{if(!valid())throw Error('The intake source changed. Choose the tool again.');check();};
  if(id==='open-recovery'){
@@ -124,6 +128,18 @@ async function route(id){
   }
   message('Recovered '+catalog.evidence.scenes+' Scenes, '+catalog.evidence.metasprites+' Metasprites, '+catalog.evidence.animations+' Animations from '+catalog.label+'. Resources also includes three Stage 01 courtyard background pages and 12 CHR uploads.'+(receipt.actions.some(a=>a.id==='audio')?' Open ROM Audio Library to audition a recovered cue.':''));
   return true;
+ }
+ if(id==='prepared-project'){
+  // the same preparation and transactional replacement as the RE workspace's Prepare / Import, without leaving the intake
+  verify();if(Forge15.dirty&&!confirm('Open the ROM project with its recovered resources? It replaces the current project; save it first to retain changes.'))return false;
+  message('Preparing the ROM project with the resources recovered for this cartridge…');
+  if(!await services.InvestigationUI.preview({bytes,name:receipt.source.name,isCurrent:valid}))throw Error(document.getElementById('investigationStatus')?.textContent||'The ROM project could not be prepared.');
+  verify();if(!services.InvestigationUI.importProject())throw Error(document.getElementById('investigationStatus')?.textContent||'The ROM project could not be imported.');
+  if(services.SourceContext.project()?.sha256===receipt.source.sha256){expected=guard();invalidated=false;refreshContext();}
+  const recovered=S.scenes.filter(x=>x.captureMeta?.cadPort).length,native=S.nativeGame?.profile&&S.nativeGame.profile!==services.ROMProject.profile?S.nativeGame.profile:null;
+  message((native?'Native resources project opened ('+native+'): ':'ROM project opened: ')+S.scenes.length+' scene'+(S.scenes.length===1?'':'s')+(recovered?', '+recovered+' of them recovered for this cartridge (captured copies)':'')+'. The original ROM bytes are preserved in the project.');
+  // the workflow continues in this intake (recovery, opening recovered scenes)
+  panel.open=true;return true;
  }
  if(id==='rom-project'){verify();const result=await services.InvestigationUI.preview({bytes,name:receipt.source.name,isCurrent:valid});verify();switchTab('disasm');services.SpatialREUI.show();document.getElementById('investigationWorkspace').scrollIntoView?.({block:'start'});return result;}
  if(id==='source'){

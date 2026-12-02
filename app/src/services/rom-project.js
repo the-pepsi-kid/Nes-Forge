@@ -47,7 +47,9 @@ function validateInspection(n,bytes,expectedProfile=profile){
  return n;
 }
 function validateInvestigation(p){const {bytes}=validate(p);return validateInspection(p.investigation,bytes);}
-async function create(input,name){
+// recovered: editable scenes already recovered for this cartridge (from the Resource Library, by its SHA-256). They are
+// captured copies: they join the project beside the physical CHR copies, and the source stays the unchanged output.
+async function create(input,name,{recovered=[]}={}){
  const bytes=Uint8Array.from(input),c=container(bytes),source={name:String(name||'NES source').slice(0,160),sha256:format.sha256(bytes),byteLength:bytes.length,profile};
  const analysis=await services.REAnalysis.open(bytes,{name:source.name,allowLegacyHeaderLayout:true}),scenes=[],resources=[];
  const sheets=Math.min(maxSheets,Math.ceil((c.layout.chr?.length||0)/4096));
@@ -56,6 +58,8 @@ async function create(input,name){
   scene.name='Physical CHR '+i+' · tiles '+firstTile+'–'+(firstTile+tileCount-1);
   scenes.push(scene);resources.push({sceneId:scene.id,firstTile,tileCount});
  }
+ const ids=new Set(scenes.map(x=>x.id));
+ for(const scene of recovered||[]){if(!scene||ids.has(scene.id)||scene.captureMeta?.cadPort?.sourceSha256!==source.sha256)continue;ids.add(scene.id);scenes.push(cp(scene));}
  if(!scenes.length)scenes.push(makeScene({id:'source-scratchpad-'+source.sha256,name:'Scratchpad · source CHR RAM unresolved',chr:normalizeTiles(),sprChr:normalizeTiles(),tileProps:Array(256).fill(0),buildInclude:false,captureMeta:{mode:'source-scratchpad',note:'Empty authored scratchpad. The source has no stored CHR ROM; runtime graphics and game scenes remain unresolved.'}}));
  const h=c.header,p={format:'NESForge',version:12,foundation:Forge.release.version,projectName:(source.name.replace(/\.nes$/i,'')+' · ROM project').slice(0,120),scenes,activeScene:0,worlds:[],animations:[],metasprites:[],gameplay:Forge165.config.defaults(),worldRuntime:services.WorldConfig.defaults(),audioRuntime:services.AudioConfig.defaults(),gameplayCore:services.GameplayModel.defaults(),asmSource:'',instruments:[],patterns:[],orderList:[[0,0,0,0,0]],sfx:[],tempo:150,speed:6,audRows:64,mapper:h.mapper,mirroring:(bytes[6]&1)?'v':'h',hasSRAM:!!(bytes[6]&2),prgBanks:Math.ceil(h.prgSize/16384),chrBanks:Math.ceil(h.chrSize/8192),packScenes:true,importedRom:null,selTile:0,editTile:0,selSprite:-1,selEntity:-1,chrBank:'bg',_selAnim:0,_animFrame:0};
  const normalized=services.ProjectStore.prepareLoad(p);

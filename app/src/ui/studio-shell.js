@@ -115,6 +115,9 @@ if(main)main.before(panel);else document.body.append(panel);
 const toolEntries=[
   ['Files',[['Open project file','button:not([id])',byText('.project-bar button','Open Project')],['Load from this browser',null,byText('.project-bar button','Load')],
     ['Open Forge ROM','#npOpenRom166'],['Upload image','.ctl>button[onclick*="fileIn"]'],['Load .zip pack (legacy)','.ctl>button[onclick*="zipIn"]'],['Import ROM (legacy)','.ctl>button[onclick*="romIn"]'],['Export…','.ctl>button[onclick="exportAll()"]']]],
+  ['Artwork', [['Image Studio', '#imageStudioButton'], ['Quick tile import', '#quickImageIn'],
+    ['Refine from raster source', '#nativeRasterIn'], ['Compare joint palettes', '#nativeJointIn'],
+    ['Living Art animation', null, null, () => {setMode('edit');services.NativeArt.animationPanel();}]]],
   ['Recovery and native tools',[['Project investigation','#investigationOpen'],['Area library','#areaLibraryOpen'],['Recovered content (Punch-Out)','#punchOutContentOpen'],['Open native World','#nativeWorldOpen'],
     ['Native tools','#fcw-z2'],['Resource relationships','#fcw-relations'],['Extraction status','#fcw-coverage'],['Connected Workspace','#fcw-open']]],
   ['Game',[['Gameplay','#npGameplayOpen166'],['Build .NES ROM (download)','.ctl>button[onclick="buildNesRom()"]'],['Build & Run','.ctl>button[onclick="buildAndRun()"]']]],
@@ -154,6 +157,10 @@ const NES=typeof NP!=='undefined'?NP:null;
 function sceneData(id){try{return services.ResourcePreview.scene(id);}catch(_){return (typeof S!=='undefined'?S.scenes.find(s=>s.id===id):null);}}
 function drawScene(sc,canvas){
   if(!NES||!sc)return false;const ctx=canvas.getContext('2d');canvas.width=256;canvas.height=240;const img=ctx.createImageData(256,240),d=img.data;
+  try {
+    const view = services.ImageEngine.sceneView(sc, S);
+    if (view) {d.set(view.rgba);ctx.putImageData(img, 0, 0);return true;}
+  } catch (_) { /* A stale profile can still use its stored draft thumbnail. */ }
   const chr=sc.chr||(typeof S!=='undefined'?S.chr:null),pal=sc.pal||[[15,0,16,48]],nt=sc.nt||[],attr=sc.attr||[];if(!chr)return false;
   for(let ty=0;ty<30;ty++)for(let tx=0;tx<32;tx++){const t=chr[nt[ty*32+tx]|0];if(!t)continue;const a=attr[(ty>>2)*8+(tx>>2)]|0,p=pal[(a>>(((ty>>1)&1)*4+((tx>>1)&1)*2))&3]||pal[0];
     for(let y=0;y<8;y++)for(let x=0;x<8;x++){const c=t[y][x],rgb=NES[(c?p[c]:pal[0][0])&63],i=((ty*8+y)*256+tx*8+x)*4;d[i]=rgb[0];d[i+1]=rgb[1];d[i+2]=rgb[2];d[i+3]=255;}}

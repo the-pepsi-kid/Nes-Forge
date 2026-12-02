@@ -37,7 +37,13 @@ function remapBuildScenes(entries,scenes){
   });
   return {scenes:copies,map};
 }
-function backendFor(snapshot){return snapshot.nativeGame?'native-engine':snapshot.worldRuntime?.enabled?'world':snapshot.gameplay?.mode==='single-room'?'single-room':snapshot.asmSource.trim()&&snapshot.packScenes===false?'unpacked-custom':'packed';}
+function backendFor(snapshot) {
+  if (snapshot.nativeGame) return 'native-engine';
+  if (snapshot.worldRuntime?.enabled) return 'world';
+  if (snapshot.gameplay?.mode === 'single-room') return 'single-room';
+  if (services.NativeArt.selectedProfile(snapshot)) return 'native-art';
+  return String(snapshot.asmSource || '').trim() && snapshot.packScenes === false ? 'unpacked-custom' : 'packed';
+}
 function plan(options={}){
   if(!services.ProjectStore?.prepareSnapshot)throw Error('ProjectStore preparation is required before building.');
   return planSource(services.ProjectStore.prepareSnapshot({intent:'build'}),options);
@@ -49,7 +55,7 @@ function planDetached(project,options={}){
   if(source.version!==services.ProjectStore.schema)throw Error('Detached builds require the current project schema.');
   if(typeof source.asmSource!=='string'||source.asmSource.trim())throw Error('Detached builds require generated Forge code; custom assembly remains live-only.');
   const backend=backendFor(source);
-  if(!['world','single-room'].includes(backend)&&!(options.allowViewer===true&&backend==='packed'))throw Error('Detached builds require a generated World or single-room runtime; a static scene viewer requires explicit allowViewer.');
+  if(!['world','single-room'].includes(backend)&&!(options.allowViewer===true&&['packed','native-art'].includes(backend)))throw Error('Detached builds require a generated World or single-room runtime; a static scene viewer requires explicit allowViewer.');
   if(backend==='packed'&&source.mapper!==0)throw Error('The detached generated scene viewer requires mapper 0 (NROM).');
   const result=planSource(source,{});result.detached=true;return result;
 }
@@ -63,6 +69,22 @@ function planSource(source,options){
     const diagnostics=[diagnostic('info','native-validation','Native recipe validation passed for this snapshot. Compile and verify the rebuilt game to check the visible result.','native-validation'),
       diagnostic('info','native-writer-scope',services.ProjectCapabilities?.describe(source).scope||services.NativeEngineProject.capabilities(source.nativeGame.profile).buildScope,'native-validation')];
     const p={source,backend,profile:{id:source.nativeGame.profile,mapper:source.mapper},phases:['prepare-snapshot','native-validation'],diagnostics};completedPlans.add(p);return p;
+  }
+  if (backend === 'native-art') {
+    const mode = services.NativeArt.selectedProfile(source);
+    if (!mode) throw Error('Native artwork requires a selected artwork profile.');
+    const extended = mode === 'extended';
+    const nativeArt = extended ? services.NativeArtExtended.compile(source) : services.NativeArt.compile(source, {
+      raster: mode === 'raster',
+      multi: mode === 'multi' || mode === 'color',
+      color: mode === 'color'
+    });
+    const profile = {id: nativeArt.profile, mapper: extended ? 5 : 4};
+    const detail = `${nativeArt.records.length} scene(s), ${nativeArt.splitCount} raster split(s), ${extended ? 'MMC5 experimental' : 'MMC3'}. Right or Start advances. Left goes back.`;
+    const p = {source, backend, profile, nativeArt, phases: ['prepare-snapshot', 'native-art-validate'],
+      diagnostics: [diagnostic('info', 'native-art', detail, 'native-art-validate')]};
+    completedPlans.add(p);
+    return p;
   }
   if(!['packed','unpacked-custom','single-room','world'].includes(backend))throw Error('Unsupported build backend: '+backend);
   const gameplayCore=backend==='world'?null:services.GameplayCompiler.plan(source,{backend});
@@ -214,7 +236,7 @@ function compile(input){
   const p=completedPlans.has(input)?input:BuildGraph.plan(input||{});
   if(p.compiled)throw Error('A build graph is single-use. Prepare a new graph before compiling again.');
   p.compiled=true;
-  let result=p.backend==='native-engine'?services.NativeEngineProject.build(p.source):p.backend==='world'?services.WorldCompiler.compile(p):emitNrom(p);if(p.backend==='single-room')result=emitGameplay(p,result);
+  let result=p.backend==='native-art'?p.nativeArt:p.backend==='native-engine'?services.NativeEngineProject.build(p.source):p.backend==='world'?services.WorldCompiler.compile(p):emitNrom(p);if(p.backend==='single-room')result=emitGameplay(p,result);
   if(p.backend==='native-engine'){p.phases.push('native-encode');p.diagnostics.push(...result.diagnostics);}
   p.phases.push('artifact');
   const diagnostics=p.diagnostics.map(d=>d.code==='placement-pending'?diagnostic('info','placement-complete','Metadata allocated at $'+result.metadata.extensionAddress.toString(16).toUpperCase()+' with code and reserved data preserved.','allocation'):d);
@@ -230,8 +252,8 @@ function build(options){
   const blog=$('buildLog');if(blog)blog.textContent='';
   const log=(message,kind='bl-ok')=>{if(!blog)return;const row=document.createElement('div');row.className=kind;row.textContent=message;blog.appendChild(row);};
   try{
-    const artifact=RuntimeCompiler.compile(options),rom=RuntimeCompiler.commit(artifact);
-    log('Built '+(artifact.backend==='native-engine'?'preserved native engine':artifact.backend==='world'?'World Runtime':artifact.backend==='single-room'?'First Playable Room':artifact.backend==='unpacked-custom'?'unpacked custom NROM':'packed NROM')+': '+artifact.metadata.prgSize/1024+' KB PRG + '+(artifact.metadata.chrSize||8192)/1024+' KB CHR • '+rom.length+' bytes.');
+    const artifact=Forge.core.build({target:'nes',options,commit:true}),rom=artifact.rom;
+    log('Built '+(artifact.backend==='native-art'?(artifact.profile.mapper===5?'native MMC5 Art (experimental)':'native MMC3 Art'):artifact.backend==='native-engine'?'preserved native engine':artifact.backend==='world'?'World Runtime':artifact.backend==='single-room'?'First Playable Room':artifact.backend==='unpacked-custom'?'unpacked custom NROM':'packed NROM')+': '+artifact.metadata.prgSize/1024+' KB PRG + '+(artifact.metadata.chrSize||8192)/1024+' KB CHR • '+rom.length+' bytes.');
     for(const entry of artifact.diagnostics)log(entry.message,entry.severity==='warning'?'bl-warn':'bl-ok');
     if(artifact.gameplay){log('Left/Right: move · A: jump · B: attack · Start: restart.');for(const warning of artifact.gameplay.spec.warnings||[])log(warning,'bl-warn');}
     if(artifact.world)log('Left/Right: move · A: jump · B: attack animation · Up: enter linked marker · Start: restart.');
@@ -250,7 +272,7 @@ function build(options){
 // Reading the route neither captures editor buffers nor validates/builds a ROM.
 const BuildGraph=services.BuildGraph={profile,phaseOrder,backendFor,selectedSceneEntries,plan,planDetached,preflight,checkCurrent,identity,lastDiagnostics:[],
   ownership:'Live capture or detached validation prepares the source. Generated plans pass copied sources to existing codecs once; custom assembly is live-only.'};
-const RuntimeCompiler=services.RuntimeCompiler={backends:Object.freeze(['packed','unpacked-custom','single-room','world','native-engine']),compile,compileDetached:(project,options)=>compile(planDetached(project,options)),commit,build,lastArtifact:null};
+const RuntimeCompiler=services.RuntimeCompiler={backends:Object.freeze(['packed','unpacked-custom','single-room','world','native-engine','native-art']),compile,compileDetached:(project,options)=>compile(planDetached(project,options)),commit,build,lastArtifact:null};
 // These assignments replace active routes; no previous planner/builder is called.
 buildNesRom=build;
 window.forge15_preflight=preflight;

@@ -13,7 +13,8 @@
  */
 (()=>{
 'use strict';
-const F=window.Forge,services=F.services,VERSION=1;
+const F=window.Forge,services=F.services,core=F.core,VERSION=1;
+const target='nes', emulator=core.target(target).emulator;
 const registry=new Map(),listeners=new Set(),adapters=new Map();
 const state={pack:null,packName:null,buildable:null};
 const fail=message=>{throw Error(message);};
@@ -80,7 +81,7 @@ function registerAdapter({id,kind,title}){
 
 // ---------- shared helpers ----------
 const store=()=>services.ProjectStore;
-function project(){return JSON.parse(store().serialize());}
+function project(){return JSON.parse(core.saveProject(target));}
 // Edits are one Undo step: the editor's history snapshot is taken before the commit, as the panels do.
 // Opening a different project (ROM import) is not an edit: it starts a fresh history like Open.
 function commitProject(next,intent,{open=false}={}){
@@ -175,7 +176,7 @@ register({name:'commands.describe',group:'system',title:'Describe a command',arg
 register({name:'system.info',group:'system',title:'Environment',summary:'Release, available interface features and registered adapters.',
   run:()=>({release:cp(F.release),commandVersion:VERSION,commands:registry.size,ui:hasUI(),
     webxr:typeof navigator!=='undefined'&&!!navigator.xr,gamepads:typeof navigator!=='undefined'&&typeof navigator.getGamepads==='function',
-    adapters:[...adapters.values()].map(cp)})});
+    adapters:[...adapters.values()].map(cp),targets:core.targets()})});
 
 register({name:'project.info',group:'project',title:'Project summary',
   run:()=>{const {p,cap}=context();return {name:p.projectName,schema:p.version,foundation:p.foundation,kind:cap.kind,backend:cap.backend,label:cap.label,
@@ -184,13 +185,13 @@ register({name:'project.info',group:'project',title:'Project summary',
 register({name:'project.new',group:'project',title:'New blank project',mutates:true,
   run:()=>{store().initializeBlank();rememberBuildable();emit({type:'project',intent:'new'});return {name:store().capture().projectName};}});
 register({name:'project.load',group:'project',title:'Load a Forge project (JSON text)',mutates:true,args:{json:{type:'string',required:true}},
-  run:a=>{store().load(a.json,{intent:'command:load'});rememberBuildable();emit({type:'project',intent:'load'});return {name:store().capture().projectName};}});
+  run:a=>{core.openProject({target,project:a.json,options:{intent:'command:load'}});rememberBuildable();emit({type:'project',intent:'load'});return {name:store().capture().projectName};}});
 register({name:'project.undo',group:'project',title:'Undo',mutates:true,summary:'Reverts the last edit (any panel or command).',
   run:()=>{if(typeof undo!=='function'||!undoStack.length)fail('Nothing to undo');undo();emit({type:'project',intent:'undo'});return {remaining:undoStack.length};}});
 register({name:'project.redo',group:'project',title:'Redo',mutates:true,
   run:()=>{if(typeof redo!=='function'||!redoStack.length)fail('Nothing to redo');redo();emit({type:'project',intent:'redo'});return {remaining:redoStack.length};}});
 register({name:'project.save',group:'project',title:'Serialize the project',summary:'Returns the project JSON exactly as Save Project writes it.',
-  run:()=>({json:store().serialize()})});
+  run:()=>({json:core.saveProject(target)})});
 register({name:'project.replace',group:'project',title:'Commit an edited project',mutates:true,
   summary:'Commits a whole edited project as one Undo step through ProjectStore. Use for scripted edits.',args:{json:{type:'string',required:true},intent:{type:'string',default:'edit'}},
   run:a=>{commitProject(a.json,a.intent);return {name:store().capture().projectName};}});
@@ -198,7 +199,7 @@ register({name:'project.replace',group:'project',title:'Commit an edited project
 register({name:'rom.inspect',group:'rom',title:'Inspect a ROM (intake report)',
   summary:'The editor intake report for an exact ROM: container, recognised profile and what each resource type supports (inspect / edit / build).',
   args:{bytes:{type:'bytes',required:true},name:{type:'string',default:'rom.nes'}},
-  run:async a=>{const r=await services.ProjectGateway.inspect(a.bytes,{name:a.name});
+  run:async a=>{const r=await core.inspectCartridge({target,bytes:a.bytes,name:a.name});
     return {kind:r.kind,source:cp(r.source),container:cp(r.container)||null,profile:r.profile||null,rows:cp(r.rows||[]),
       actions:(r.actions||[]).map(x=>cp(typeof x==='object'?{id:x.id,label:x.label||x.title,enabled:x.enabled!==false}:x)),limitations:cp(r.limitations||[])};}});
 register({name:'rom.import',group:'rom',title:'Import a ROM as a new project',mutates:true,
@@ -218,7 +219,7 @@ register({name:'pack.list',group:'pack',title:'List records in the open pack',ar
 register({name:'pack.openProject',group:'pack',title:'Open a project from the pack',mutates:true,args:{path:{type:'string',required:true}},
   run:async a=>{if(!state.pack)fail('Open a pack first (pack.open).');const rec=await state.pack.entry(a.path);
     if(!['project','nativeProject','audioProject','animationProject'].includes(rec.kind))fail('Not a project record: '+rec.kind);
-    store().load(rec.data,{intent:'command:pack-project'});rememberBuildable();emit({type:'project',intent:'pack-project'});return {name:store().capture().projectName,kind:rec.kind};}});
+    core.openProject({target,project:rec.data,options:{intent:'command:pack-project'}});rememberBuildable();emit({type:'project',intent:'pack-project'});return {name:store().capture().projectName,kind:rec.kind};}});
 
 register({name:'resources.list',group:'resources',title:'List resources',
   summary:'Every resource in the live project with its editability level (build / native / copy / reference / unknown).',
@@ -305,10 +306,10 @@ register({name:'writer.suggest',group:'writers',title:'Native writer options for
     return {key:a.key,editability:editability(node,ctx),suggestions:cp(out)};}});
 
 register({name:'build.check',group:'build',title:'Check the build',summary:'Compiles without saving or downloading. A refusal names the asset, field and writer route.',
-  run:()=>guardedBuild(async()=>{const artifact=services.RuntimeCompiler.compile();return {ok:true,backend:artifact.backend,bytes:artifact.rom.length,sha256:await sha256(artifact.rom),
+  run:()=>guardedBuild(async()=>{const artifact=core.build({target});return {ok:true,backend:artifact.backend,bytes:artifact.rom.length,sha256:await sha256(artifact.rom),
     diagnostics:(artifact.diagnostics||[]).map(cp)};})});
 register({name:'build.rom',group:'build',title:'Build the ROM',summary:'Compiles and returns the ROM (base64) with its SHA-256.',
-  run:()=>guardedBuild(async()=>{const artifact=services.RuntimeCompiler.compile(),rom=services.RuntimeCompiler.commit(artifact);
+  run:()=>guardedBuild(async()=>{const artifact=core.build({target,commit:true}),rom=artifact.rom;
     return {backend:artifact.backend,bytes:rom.length,sha256:await sha256(rom),base64:bytesToBase64(rom),diagnostics:(artifact.diagnostics||[]).map(cp)};})});
 
 register({name:'build.changes',group:'build',title:'Changes since the last buildable state',
@@ -316,27 +317,23 @@ register({name:'build.changes',group:'build',title:'Changes since the last build
   run:()=>({changes:changedAssets()})});
 
 register({name:'emulator.load',group:'emulator',title:'Load ROM bytes into the emulator',needs:'emulator',args:{bytes:{type:'bytes',required:true},name:{type:'string',default:'rom.nes'}},
-  run:a=>{emuLoadRomData(a.bytes,a.name,0);return {loaded:!!emu.loaded,mapper:emu.mapper,prgBytes:emu.prgSize};}});
+  run:a=>core.loadCartridge({target,bytes:a.bytes,name:a.name})});
 register({name:'emulator.loadBuilt',group:'emulator',title:'Build and load the project into the emulator',needs:'emulator',
-  run:()=>{const artifact=services.RuntimeCompiler.compile(),rom=services.RuntimeCompiler.commit(artifact);emuLoadRomData(rom,'built.nes',0);return {loaded:!!emu.loaded,bytes:rom.length};}});
+  run:()=>{const {rom}=core.build({target,commit:true});const result=core.loadCartridge({target,bytes:rom,name:'built.nes'});return {loaded:result.loaded,bytes:rom.length};}});
 register({name:'emulator.frames',group:'emulator',title:'Advance frames',needs:'emulator',args:{count:{type:'int',default:1,min:1,max:36000}},
-  run:a=>{if(!emu.loaded)fail('No ROM loaded in the emulator.');const tab=S.tab;S.tab='emu';try{for(let i=0;i<a.count;i++)emuRunFrame();}finally{S.tab=tab;}return {frame:emu.frameCount??null};}});
+  run:a=>emulator.frames(a.count)});
 register({name:'emulator.screen',group:'emulator',title:'Current screen (RGBA 256x240)',needs:'emulator',
-  run:()=>{if(!emu.frameBuffer)fail('No frame yet.');return {width:256,height:240,format:'rgba',base64:bytesToBase64(new Uint8Array(emu.frameBuffer.buffer||emu.frameBuffer))};}});
-register({name:'emulator.reset',group:'emulator',title:'Reset the emulator',needs:'emulator',run:()=>{services.EmulatorBridge.reset();return {reset:true};}});
+  run:()=>{const {bytes,...info}=emulator.screen();return {...info,base64:bytesToBase64(bytes)};}});
+register({name:'emulator.reset',group:'emulator',title:'Reset the emulator',needs:'emulator',run:()=>emulator.reset()});
 
 /* Input-agnostic controller: every adapter (keyboard, touch, gamepad, XR controller or hand,
  * agent) presses the same eight NES buttons through this command. */
-const BUTTON={a:1,b:2,select:4,start:8,up:16,down:32,left:64,right:128};
-const KEY={a:'KeyZ',b:'KeyX',select:'ShiftLeft',start:'Enter',up:'ArrowUp',down:'ArrowDown',left:'ArrowLeft',right:'ArrowRight'};
 register({name:'input.set',group:'input',title:'Press or release NES buttons',needs:'emulator',
   args:{buttons:{type:'object',required:true}},
   summary:'buttons: {a,b,select,start,up,down,left,right: true|false}. The same path for every interface.',
-  run:a=>{for(const [name,down] of Object.entries(a.buttons)){if(!(name in BUTTON))fail('Unknown button '+name);if(typeof down!=='boolean')fail(name+' must be true or false');
-      if(down)emuKeys[KEY[name]]=true;else delete emuKeys[KEY[name]];}
-    return {held:Object.keys(BUTTON).filter(n=>emuKeys[KEY[n]])};}});
+  run:a=>emulator.setInput(a.buttons)});
 
 F.commands=Object.freeze({version:VERSION,register,list,describe,run,subscribe,registerAdapter,registerSuggestions,
-  adapters:()=>[...adapters.values()].map(cp),buttons:Object.freeze({...BUTTON})});
+  adapters:()=>[...adapters.values()].map(cp),buttons:emulator.buttons});
 services.Commands=F.commands;
 })();

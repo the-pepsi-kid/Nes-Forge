@@ -410,7 +410,9 @@ function parseRomHeader(input){const r=input instanceof Uint8Array?input:Uint8Ar
   if(i.format==='iNES 1.0'&&(i.vsUnisystem||i.playChoice))throw new Error('VS System / PlayChoice ROMs are not supported');
   if(i.format==='NES 2.0'&&i.submapper)throw new Error('NES 2.0 submapper '+i.mapper+'.'+i.submapper+' is not supported by this emulator.');
   if(!i.prgSize)throw new Error('ROM has no PRG bank');const prgSize=i.prgSize,chrSize=i.chrSize,headerSize=i.headerSize,mapper=i.mapper;
-  if(i.truncated)throw new Error('ROM is truncated');if(![0,1,2,3,4,7,11,66].includes(mapper))throw new Error('Unsupported mapper '+mapper+'. Supported: 0, 1, 2, 3, 4, 7, 11, 66.');if(mapper===0&&(prgSize>32768||chrSize>8192))throw new Error('Invalid NROM bank sizes');
+  if(i.truncated)throw new Error('ROM is truncated');
+  if(mapper===5&&!isForgeExtendedArtRom(r,i))throw new Error('Mapper 5 is supported for Forge extended artwork cartridges.');
+  if(![0,1,2,3,4,5,7,11,66].includes(mapper))throw new Error('Unsupported mapper '+mapper+'. Supported: 0, 1, 2, 3, 4, 7, 11, 66, and Forge extended artwork (5).');if(mapper===0&&(prgSize>32768||chrSize>8192))throw new Error('Invalid NROM bank sizes');
   return {prgSize,chrSize,headerSize,mapper,mirror:i.mirror,battery:i.battery,trainer:i.trainer,headerFormat:i.format,
     ...(i.format==='archaic iNES'?{declaredMapper:i.declaredMapper,mapperEvidence:InesHeader.describe(i)}:{})};}
 function romChrBanks(rom){const h=parseRomHeader(rom),banks=[];for(let b=0;b<h.chrSize/4096;b++)banks.push({tiles:decodeTiles(rom,h.headerSize+h.prgSize+b*4096),label:'4 KB bank '+b});return banks;}
@@ -435,8 +437,38 @@ function clearEmuKeys(){if(typeof emuKeys!=='undefined')for(const k of Object.ke
 function renderEmuLine(line,baseY,baseNTY){
   if(!emu.frameBuffer){emu.frameBuffer=new Uint8ClampedArray(256*240*4);emu.bgFrameBuffer=new Uint8ClampedArray(256*240*4);}
   const opaque=emu._lineOpaque||(emu._lineOpaque=new Uint8Array(256)),colors=emu._lineColors||(emu._lineColors=new Uint8Array(256)),mask=emu.ppuMask,scrollX=(emu.tAddr&31)*8+emu.fineX,ntx=(emu.tAddr>>10)&1,worldY=baseY+line,localY=((worldY%240)+240)%240,nty=baseNTY^(Math.floor(worldY/240)&1);opaque.fill(0);colors.fill(ppuBusRead(0x3F00));
-  if(mask&8)for(let x=0;x<256;x++){if(x<8&&!(mask&2))continue;const worldX=scrollX+x,localX=worldX&255,nt=(nty*2+(ntx^((worldX>>8)&1)))*1024,tr=localY>>3,tc=localX>>3,t=emu.vram[ppuMirror(nt+tr*32+tc)],a=emu.vram[ppuMirror(nt+960+(tr>>2)*8+(tc>>2))],pal=(a>>((((tr>>1)&1)*2+((tc>>1)&1))*2))&3,chr=(emu.ppuCtrl&16?4096:0)+t*16,bit=7-(localX&7),ci=((ppuBusRead(chr+(localY&7))>>bit)&1)|(((ppuBusRead(chr+(localY&7)+8)>>bit)&1)<<1);opaque[x]=ci;colors[x]=ppuBusRead(0x3F00+(ci?pal*4+ci:0));}
-  function put(buffer,x,color){if(mask&1)color&=0x30;const rgb=NP[color&63]||NP[15],o=(line*256+x)*4;buffer[o]=rgb[0];buffer[o+1]=rgb[1];buffer[o+2]=rgb[2];buffer[o+3]=255;}
+  const extended = emu.mapper === 5 && emu.mmc5ExMode === 1;
+  if (mask & 8) for (let x = 0; x < 256; x++) {
+    if (x < 8 && !(mask & 2)) continue;
+    const worldX = scrollX + x;
+    const localX = worldX & 255;
+    const nameTable = (nty * 2 + (ntx ^ ((worldX >> 8) & 1))) * 1024;
+    const row = localY >> 3;
+    const column = localX >> 3;
+    const cell = row * 32 + column;
+    const tile = emu.vram[ppuMirror(nameTable + cell)];
+    const pattern = tile * 16 + (localY & 7);
+    let palette, low, high;
+    if (extended) {
+      const attribute = emu.mmc5Ex[cell];
+      palette = attribute >> 6;
+      const address = (attribute & 63) * 4096 + pattern;
+      low = emu.chrRom[address % emu.chrRom.length];
+      high = emu.chrRom[(address + 8) % emu.chrRom.length];
+    } else {
+      const attribute = emu.vram[ppuMirror(nameTable + 960 + (row >> 2) * 8 + (column >> 2))];
+      palette = (attribute >> ((((row >> 1) & 1) * 2 + ((column >> 1) & 1)) * 2)) & 3;
+      const address = (emu.ppuCtrl & 16 ? 4096 : 0) + pattern;
+      low = ppuBusRead(address);
+      high = ppuBusRead(address + 8);
+    }
+    const bit = 7 - (localX & 7);
+    const color = ((low >> bit) & 1) | (((high >> bit) & 1) << 1);
+    opaque[x] = color;
+    colors[x] = ppuBusRead(0x3F00 + (color ? palette * 4 + color : 0));
+  }
+  const videoPalette = mask & 224 ? NATIVE_ART_EMPHASIS[mask >> 5] : NP;
+  function put(buffer,x,color){if(mask&1)color&=0x30;const rgb=videoPalette[color&63]||NP[15],o=(line*256+x)*4;buffer[o]=rgb[0];buffer[o+1]=rgb[1];buffer[o+2]=rgb[2];buffer[o+3]=255;}
   for(let x=0;x<256;x++)put(emu.bgFrameBuffer,x,colors[x]);let hit=-1;const claimed=emu._lineClaimed||(emu._lineClaimed=new Uint8Array(256));claimed.fill(0);let visible=0;
   if(mask&16)for(let i=0;i<64;i++){const off=i*4,top=emu.oamMem[off]+1,height=emu.ppuCtrl&32?16:8;if(top>239||line<top||line>=top+height)continue;if(visible++>=8){emu.ppuStatus|=32;continue;}const t=emu.oamMem[off+1],at=emu.oamMem[off+2],sx=emu.oamMem[off+3],py=at&128?height-1-(line-top):line-top;const bank=height===16?(t&1)*4096:(emu.ppuCtrl&8?4096:0),ti=height===16?(t&254)+(py>>3):t,chr=bank+ti*16,p0=ppuBusRead(chr+(py&7)),p1=ppuBusRead(chr+(py&7)+8);for(let px=0;px<8;px++){const x=sx+px;if(x>=256||(x<8&&!(mask&4)))continue;const bit=at&64?px:7-px,ci=((p0>>bit)&1)|(((p1>>bit)&1)<<1);if(!ci)continue;if(i===0&&x<255&&opaque[x]&&(mask&8)&&hit<0)hit=x;if(claimed[x])continue;claimed[x]=1;if((at&32)&&opaque[x])continue;colors[x]=ppuBusRead(0x3F10+(at&3)*4+ci);}}
   for(let x=0;x<256;x++)put(emu.frameBuffer,x,colors[x]);return hit;
@@ -868,6 +900,23 @@ function ent_drawAll(bx,z){
 // ═══════════════════════════════════════════════
 function view_update(){snapshot();const sc=S.scenes[S.activeScene];sc.view={...sc.view,w:clamp(document.getElementById('viewW').value,64,512,256),h:clamp(document.getElementById('viewH').value,64,480,240),hBorder:clamp(document.getElementById('viewHB').value,0,128),vBorder:clamp(document.getElementById('viewVB').value,0,120)};notify('camera');}
 
+// A translated page (CAD-PORT) records its geometry: the part of the scene outside the recovered page is padding (tile
+// numbers there are not recovered content), and quadrants whose palette the translation does not state are not
+// recovered colours. Both are marked on the canvas; the scene's data is not changed.
+function recoveredPage_drawOverlay(bx,z){
+  const m=S.scenes[S.activeScene]?.captureMeta?.cadPort,g=m?.geometry;if(!g||document.getElementById('oBounds')?.checked===false)return;
+  const w=Math.max(0,Math.min(32,g.width|0)),h=Math.max(0,Math.min(30,g.height|0));bx.save();
+  if(w<32||h<30){bx.fillStyle='rgba(110,0,150,0.6)';if(w<32)bx.fillRect(w*8*z,0,(256-w*8)*z,240*z);if(h<30)bx.fillRect(0,h*8*z,w*8*z,(240-h*8)*z);
+    // the page's edge, drawn on the padding side so that no pixel of the page itself is covered
+    const lw=Math.max(1,z);bx.strokeStyle='rgba(255,140,255,0.95)';bx.lineWidth=lw;bx.setLineDash([4*z,3*z]);bx.beginPath();
+    if(w<32){bx.moveTo(w*8*z+lw/2,0);bx.lineTo(w*8*z+lw/2,Math.min(240,h*8+1)*z);}if(h<30){bx.moveTo(0,h*8*z+lw/2);bx.lineTo(Math.min(256,w*8+1)*z,h*8*z+lw/2);}bx.stroke();bx.setLineDash([]);
+    bx.fillStyle='rgba(255,215,255,0.95)';bx.font=(7*z)+'px monospace';
+    const text='padding: outside the recovered '+w+'x'+h+'-tile page';if(h<30)bx.fillText(text,3*z,(h*8+11)*z);else bx.fillText(text.slice(0,Math.max(4,32-w)*1.2|0),(w*8+3)*z,11*z);
+    if(h<29&&(m.unresolvedQuadrants||[]).length)bx.fillText('yellow X: palette not stated by the translation (attribute 0 is a placeholder)',3*z,(h*8+20)*z);}
+  const un=m.unresolvedQuadrants||[];if(un.length){bx.strokeStyle='rgba(255,230,0,0.95)';bx.lineWidth=Math.max(1,z);
+    for(const [qx,qy] of un){if(qx*2>=w||qy*2>=h)continue;bx.save();bx.beginPath();bx.rect(qx*16*z,qy*16*z,16*z,16*z);bx.clip();bx.beginPath();bx.moveTo(qx*16*z,qy*16*z);bx.lineTo((qx*16+16)*z,(qy*16+16)*z);bx.moveTo((qx*16+16)*z,qy*16*z);bx.lineTo(qx*16*z,(qy*16+16)*z);bx.stroke();bx.restore();}}
+  bx.restore();
+}
 function view_drawOverlay(bx,z){
   if(!document.getElementById('viewShow')||!document.getElementById('viewShow').checked)return;
   const sc=S.scenes[S.activeScene];
@@ -1044,7 +1093,7 @@ function renderScene(){
     for(let y=0;y<=240;y+=16){cx.beginPath();cx.moveTo(0,y*z);cx.lineTo(256*z,y*z);cx.stroke()}}
   // Draw sprites on scene
   drawSpritesOnCanvas(cx,z,false);
-  ent_drawAll(cx,z);view_drawOverlay(cx,z);
+  ent_drawAll(cx,z);view_drawOverlay(cx,z);recoveredPage_drawOverlay(cx,z);
 }
 
 function renderCHR(){
@@ -1447,14 +1496,25 @@ function switchTab(t){const map={scene:'sideScene',chr:'sideChr',meta:'sideMeta'
 // ═══════════════════════════════════════════════
 // IMAGE UPLOAD + NES CONVERSION
 // ═══════════════════════════════════════════════
-function handleUpload(e){const file=e.target.files[0];e.target.value='';if(!file)return;const reader=new FileReader();reader.onerror=()=>reportError(new Error('Image could not be read'));reader.onload=()=>convertImage(reader.result);reader.readAsDataURL(file);}
+function handleUpload(event, quick = false) {
+  const file = event.target.files[0];
+  event.target.value = '';
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onerror = () => reportError(new Error('Image could not be read'));
+  reader.onload = () => {
+    if (quick) convertImage(reader.result);
+    else window.Forge.services.ImageStudio.importImage(reader.result, file.name);
+  };
+  reader.readAsDataURL(file);
+}
 
 // Drag and drop
 
 
 
 
-function convertImage(dataUrl){const img=new Image();img.onerror=()=>reportError(new Error('Could not decode this image'));img.onload=()=>{try{const c=document.createElement('canvas');c.width=256;c.height=240;const x=c.getContext('2d');x.imageSmoothingEnabled=false;x.drawImage(img,0,0,256,240);const scene=quantizeFrame(x.getImageData(0,0,256,240).data,S.pal);scene.name='Image '+(S.scenes.length+1);scene.captureMeta.mode='image';pushSceneFromCapture(scene,{target:'new'});}catch(e){reportError(e);}};img.src=dataUrl;}
+function convertImage(dataUrl){const img=new Image();img.onerror=()=>reportError(new Error('Could not decode this image'));img.onload=()=>{try{const c=document.createElement('canvas');c.width=256;c.height=240;const x=c.getContext('2d');x.imageSmoothingEnabled=false;x.drawImage(img,0,0,256,240);const scene=quantizeFrame(x.getImageData(0,0,256,240).data,S.pal);scene.name='Image '+(S.scenes.length+1);scene.captureMeta.mode='image';scene.captureMeta.mode='image';pushSceneFromCapture(scene,{target:'new'});}catch(e){reportError(e);}};img.src=dataUrl;}
 
 // ═══════════════════════════════════════════════
 // ZIP PACK LOADER

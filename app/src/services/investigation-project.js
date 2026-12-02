@@ -25,7 +25,10 @@ function validate(project){
  if(!Array.isArray(c.spatial.maps)||!Array.isArray(c.audio.cues)||!Array.isArray(c.audio.limitations))fail('Incomplete map or Audio catalog.');return n;
 }
 async function create(bytes,name){
- const input=Uint8Array.from(bytes);if(services.NativeResourceProject?.recognizes(input))return services.NativeResourceProject.create(input,name);if(services.NativeLayoutProject?.recognizes(input))return services.NativeLayoutProject.create(input,name);const profile=window.GameRENative.profiles.find(p=>p.sha256===sha(input));if(!profile)return services.ROMProject.create(input,name);
+ const input=Uint8Array.from(bytes);if(services.NativeResourceProject?.recognizes(input))return services.NativeResourceProject.create(input,name);if(services.NativeLayoutProject?.recognizes(input))return services.NativeLayoutProject.create(input,name);const profile=window.GameRENative.profiles.find(p=>p.sha256===sha(input));if(!profile){
+  // the cartridge's recovered editable scenes join a portable ROM project (same SHA-256 as the library shelf)
+  let recovered=[];try{recovered=(await services.CadPortRecovery?.editableScenes?.(sha(input)))?.scenes||[];}catch(e){try{console.warn('ROM project: recovered scenes could not be read from the library: '+(e.message||e));}catch(_){}}
+  return services.ROMProject.create(input,name,{recovered});}
  const source={name:String(name||profile.name).slice(0,160),sha256:sha(input),byteLength:input.length,profile:profile.id};
  const catalogs={native:window.GameRENative.open(input,source.name).catalog(),spatial:window.SpatialNative.inspect(input,source.name),audio:await window.NativeAudioCatalog.inspect(input)};
  const project=await services.NativeEngineProject.createPreserved(input,source.name);project.version=14;project.projectName=(source.name.replace(/\.nes$/i,'')+' · investigated game').slice(0,120);
