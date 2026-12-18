@@ -2,6 +2,8 @@
 
 Standalone NES/6502 game authoring and ROM investigation, with visual editors, source tools, an emulator and a local multiplayer pilot.
 
+**[Download NES Forge 2.0.0-alpha.13](https://github.com/the-pepsi-kid/Nes-Forge/releases/download/v2.0.0-alpha.13/NES_Forge_Workspace_11_Low_Color_Fix.html)** · [Release notes](https://github.com/the-pepsi-kid/Nes-Forge/releases/tag/v2.0.0-alpha.13)
+
 ## License
 
 **Open source — Apache License 2.0.** Original NES Forge code and documentation
@@ -19,11 +21,11 @@ on-chain does not grant copyright permission.
 
 ## Open the current build
 
-Download **Code → Download ZIP**, extract it and open **[nes-forge.html](nes-forge.html)** in Chrome or Edge. **[NES_Forge.html](NES_Forge.html)** contains exactly the same editor and is the entry served by the multiplayer host. Both are generated from one ordered source manifest.
+Download the **[alpha.13 standalone HTML](https://github.com/the-pepsi-kid/Nes-Forge/releases/download/v2.0.0-alpha.13/NES_Forge_Workspace_11_Low_Color_Fix.html)** and open it in Chrome or Edge. It works offline and includes the Image Studio low-color import fix. The browser tab still shows the older version title; use the file from [the alpha.13 release](https://github.com/the-pepsi-kid/Nes-Forge/releases/tag/v2.0.0-alpha.13).
 
-The current development alpha is **2.0.0-alpha.12 · Integrated Review 6**. See the [release notes](docs/releases/2.0.0-alpha.12.md). The [candidate record](CANDIDATE.json) identifies the exact public build, and earlier builds are historical checkpoints.
+**For source or the local multiplayer host:** **Code → Download ZIP** downloads the `main` checkout, which still contains the **alpha.12 · Integrated Review 6** build. Its [standalone editor](nes-forge.html) and [multiplayer host entry](NES_Forge.html) are generated from the same source manifest. See the [alpha.12 notes](docs/releases/2.0.0-alpha.12.md) and [candidate record](CANDIDATE.json) for that build.
 
-What's new in alpha.12:
+Highlights from alpha.12:
 
 - **Studio layout.** One bar holds **Library / Edit / Play / Build**. The Library shows every asset with a thumbnail and a badge saying whether an edit builds into your game, writes into the original ROM, is a copy only, or is reference evidence. Build names the exact asset behind a refused build. The original controls are in **Tools**, and **Classic layout** brings back the old toolbar.
 - **VR / AR.** The running game appears as a floating screen, with your stages arranged around it. This works in a desktop preview, and in WebXR on supporting headsets and phones.
